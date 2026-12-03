@@ -2,6 +2,7 @@ package webdav
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path"
 	"strings"
@@ -22,10 +23,11 @@ func (fs *WopanFS) getFileIDByPath(ctx context.Context, filePath string) (string
 
 func (fs *WopanFS) ResolvePath(ctx context.Context, filePath string) (ResolvedPath, error) {
 	cleanPath := path.Clean(filePath)
+	rootID := fs.rootFolderID()
 	if cleanPath == "/" || cleanPath == "." {
 		return ResolvedPath{
-			ID:       fs.rootID,
-			ParentID: fs.rootID,
+			ID:       rootID,
+			ParentID: rootID,
 			Info:     nil,
 		}, nil
 	}
@@ -51,10 +53,11 @@ func (fs *WopanFS) ResolvePath(ctx context.Context, filePath string) (ResolvedPa
 // - info: best-effort FileInfo (nil for root)
 func (fs *WopanFS) lookupPath(ctx context.Context, filePath string) (id string, parentID string, info *model.FileInfo, err error) {
 	cleanPath := normalizePath(filePath)
+	rootID := fs.rootFolderID()
 
 	// 根目录
 	if cleanPath == "/" {
-		return fs.rootID, fs.rootID, nil, nil
+		return rootID, rootID, nil, nil
 	}
 	if isIgnoredName(cleanPath) {
 		return "", "", nil, os.ErrNotExist
@@ -66,8 +69,8 @@ func (fs *WopanFS) lookupPath(ctx context.Context, filePath string) (id string, 
 
 	// 分割路径
 	parts := strings.Split(strings.Trim(cleanPath, "/"), "/")
-	currentID := fs.rootID
-	currentParentID := fs.rootID
+	currentID := rootID
+	currentParentID := rootID
 	currentPath := ""
 
 	// 逐级查找
@@ -139,7 +142,11 @@ func (fs *WopanFS) listAllInDirCached(ctx context.Context, dirID string) ([]*mod
 	if err != nil {
 		return nil, err
 	}
-	return cloneFileInfos(v.([]*model.FileInfo)), nil
+	files, ok := v.([]*model.FileInfo)
+	if !ok {
+		return nil, fmt.Errorf("unexpected singleflight list result type")
+	}
+	return cloneFileInfos(files), nil
 }
 
 func (fs *WopanFS) primeChildPathCache(parentPath, parentID string, files []*model.FileInfo) {

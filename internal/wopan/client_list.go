@@ -13,6 +13,8 @@ import (
 	"resty.dev/v3"
 )
 
+var cstZone = time.FixedZone("CST", 8*3600)
+
 // ListFiles 获取文件列表（个人云）
 func (c *Client) ListFiles(dirID string, page, pageSize int) ([]*model.FileInfo, error) {
 	return c.ListFilesCtx(context.Background(), ListFilesOptions{DirID: dirID, Page: page, PageSize: pageSize})
@@ -34,6 +36,7 @@ func (c *Client) ListFilesCtx(ctx context.Context, opts ListFilesOptions) ([]*mo
 		return nil, err
 	}
 	c.syncClientTokens(client)
+	usedAccessToken := c.GetAccessToken()
 
 	dirID := opts.DirID
 	if dirID == "" {
@@ -48,18 +51,21 @@ func (c *Client) ListFilesCtx(ctx context.Context, opts ListFilesOptions) ([]*mo
 	if pageNum < 0 {
 		pageNum = 0
 	}
+	pageSize := opts.PageSize
+	if pageSize <= 0 {
+		pageSize = 100
+	}
 
 	params := listFilesParams{
 		ctx:      ctx,
 		dirID:    dirID,
 		pageNum:  pageNum,
-		pageSize: opts.PageSize,
+		pageSize: pageSize,
 	}
 	files, err := c.listFilesLocked(client, params)
 	if err != nil && isLoginFailed(err) {
-		// Token 过期，尝试刷新后重试
-		if refreshErr := client.RefreshToken(); refreshErr != nil {
-			return nil, fmt.Errorf("刷新Token失败: %w", refreshErr)
+		if refreshErr := c.refreshIfNeeded(client, usedAccessToken); refreshErr != nil {
+			return nil, refreshErr
 		}
 		files, err = c.listFilesLocked(client, params)
 	}
@@ -75,15 +81,20 @@ type listFilesParams struct {
 
 // listFilesLocked 内部获取文件列表（需要持有锁）
 func (c *Client) listFilesLocked(client *wopan.WoClient, params listFilesParams) ([]*model.FileInfo, error) {
-	data, err := client.QueryAllFilesPersonal(
-		params.dirID,
-		params.pageNum,
-		params.pageSize,
-		0, // 默认排序
-		func(req *resty.Request) {
-			req.SetContext(params.ctx)
-		},
-	)
+	var data *wopan.QueryAllFilesData
+	err := safeSDKCall(func() error {
+		var callErr error
+		data, callErr = client.QueryAllFilesPersonal(
+			params.dirID,
+			params.pageNum,
+			params.pageSize,
+			0, // 默认排序
+			func(req *resty.Request) {
+				req.SetContext(params.ctx)
+			},
+		)
+		return callErr
+	})
 	if err != nil {
 		return nil, fmt.Errorf("获取文件列表失败: %w", err)
 	}
@@ -99,8 +110,8 @@ func (c *Client) listFilesLocked(client *wopan.WoClient, params listFilesParams)
 
 	files := make([]*model.FileInfo, 0, len(data.Files))
 	for _, f := range data.Files {
-		// API 返回的时间格式为 "yyyyMMddHHmmss"，例如 "20241009162834"
-		modTime, _ := time.Parse("20060102150405", f.CreateTime)
+		// API 返回的时间格式为东八区 "yyyyMMddHHmmss"，例如 "20241009162834"
+		modTime, _ := time.ParseInLocation("20060102150405", f.CreateTime, cstZone)
 		files = append(files, &model.FileInfo{
 			ID:       f.Id,
 			FID:      f.Fid,
@@ -116,6 +127,11 @@ func (c *Client) listFilesLocked(client *wopan.WoClient, params listFilesParams)
 
 // GetDownloadURL 获取下载链接
 func (c *Client) GetDownloadURL(fileID string) (string, error) {
+	return c.GetDownloadURLCtx(context.Background(), fileID)
+}
+
+// GetDownloadURLCtx 获取下载链接（支持 context 取消）
+func (c *Client) GetDownloadURLCtx(ctx context.Context, fileID string) (string, error) {
 	c.metaMu.Lock()
 	defer c.metaMu.Unlock()
 
@@ -124,23 +140,31 @@ func (c *Client) GetDownloadURL(fileID string) (string, error) {
 		return "", err
 	}
 	c.syncClientTokens(client)
+	usedAccessToken := c.GetAccessToken()
 
-	downloadURL, err := c.getDownloadURLLocked(client, fileID)
+	downloadURL, err := c.getDownloadURLLocked(ctx, client, fileID)
 	if err != nil && isLoginFailed(err) {
-		if refreshErr := client.RefreshToken(); refreshErr != nil {
-			return "", fmt.Errorf("刷新Token失败: %w", refreshErr)
+		if refreshErr := c.refreshIfNeeded(client, usedAccessToken); refreshErr != nil {
+			return "", refreshErr
 		}
-		downloadURL, err = c.getDownloadURLLocked(client, fileID)
+		downloadURL, err = c.getDownloadURLLocked(ctx, client, fileID)
 	}
 	return downloadURL, err
 }
 
-func (c *Client) getDownloadURLLocked(client *wopan.WoClient, fileID string) (string, error) {
-	res, err := client.GetDownloadUrlV2([]string{fileID})
+func (c *Client) getDownloadURLLocked(ctx context.Context, client *wopan.WoClient, fileID string) (string, error) {
+	var res *wopan.GetDownloadUrlV2Data
+	err := safeSDKCall(func() error {
+		var callErr error
+		res, callErr = client.GetDownloadUrlV2([]string{fileID}, func(req *resty.Request) {
+			req.SetContext(ctx)
+		})
+		return callErr
+	})
 	if err != nil {
 		return "", fmt.Errorf("获取下载链接失败: %w", err)
 	}
-	if len(res.List) == 0 {
+	if res == nil || len(res.List) == 0 {
 		return "", fmt.Errorf("未找到下载链接")
 	}
 	return sanitizeDownloadURL(res.List[0].DownloadUrl), nil

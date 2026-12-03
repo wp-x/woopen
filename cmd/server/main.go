@@ -1,46 +1,121 @@
 package main
 
 import (
+	"fmt"
 	"log"
+	"strings"
+	"unicode/utf8"
 
 	"woopen/internal/config"
 	"woopen/internal/middleware"
 	"woopen/internal/repository"
+	"woopen/internal/webdav"
 	"woopen/internal/wopan"
 )
 
+var forbiddenPlaceholderSecrets = map[string]struct{}{
+	"your_secure_password":                             {},
+	"replace_with_a_random_secret_at_least_32_chars":   {},
+	"replace_with_a_strong_password_at_least_12_chars": {},
+	"replace_with_output_of_openssl_rand_hex_32":       {},
+	"改成至少12位的登录密码":                                     {},
+	"改成至少32位的随机密钥":                                     {},
+	"admin123":                                         {},
+	"changeme":                                         {},
+	"password123456":                                   {},
+}
+
 func main() {
-	// 加载配置
-	cfg := config.DefaultConfig()
-	if len(cfg.AdminPassword) < 12 {
-		log.Fatal("WOOPEN_ADMIN_PASSWORD 未配置或长度不足 12 位")
+	if err := run(); err != nil {
+		log.Fatal(err)
 	}
-	if len(cfg.JWTSecret) < 32 {
-		log.Fatal("WOOPEN_JWT_SECRET 未配置或长度不足 32 位")
+}
+
+func run() error {
+	// 加载并校验配置
+	cfg := config.DefaultConfig()
+	if err := validateSecrets(cfg); err != nil {
+		return err
 	}
 	logStartup(cfg)
 
-	// 设置JWT密钥
+	// 设置 JWT 密钥与站点来源
 	middleware.JWTSecret = cfg.JWTSecret
+	middleware.SetSiteURL(cfg.SiteURL)
 
-	// 初始化数据库
+	// 初始化数据库（run 返回时必定执行 defer db.Close）
 	db, err := repository.NewDatabase(cfg.DatabasePath())
 	if err != nil {
-		log.Fatalf("初始化数据库失败: %v", err)
+		return fmt.Errorf("初始化数据库失败: %w", err)
 	}
 	defer db.Close()
 
 	repos := initRepositories(db)
+
+	// 从数据库同步 JWT 会话版本号
+	tokenVersion := 1
+	if settings, err := repos.settings.Get(); err == nil && settings != nil && settings.TokenVersion > 0 {
+		tokenVersion = settings.TokenVersion
+	}
+	middleware.SetTokenVersion(tokenVersion)
+
 	wopanClient := initWopanClient(repos.settings)
-	h := initHandler(repos, wopanClient, cfg.AdminPassword)
-	monitorService := initMonitorService(repos, wopanClient, h)
+	davFS := webdav.NewWopanFS(wopanClient)
+	h := initHandler(repos, wopanClient, cfg, davFS.InvalidateAll)
+	monitorService, notifier := initMonitorService(repos, wopanClient, h)
+	defer monitorService.Stop()
 	maybeStartMonitor(repos.settings, monitorService)
 
 	r := setupRouter(routeOptions{
-		handler: h,
+		handler:        h,
+		trustedProxies: cfg.TrustedProxies,
 	})
-	davHandler := newWebDAVHandler(wopanClient, repos.settings, cfg.AdminPassword)
-	startHTTPServer(r, davHandler, cfg.Port)
+	davHandler := newWebDAVHandler(davFS, repos.settings, h, cfg.TrustedProxies)
+	return startHTTPServer(r, davHandler, cfg.Port, monitorService, notifier)
+}
+
+func validateSecrets(cfg *config.Config) error {
+	if len(cfg.AdminPassword) < 12 {
+		return fmt.Errorf("WOOPEN_ADMIN_PASSWORD 未配置或长度不足 12 位")
+	}
+	if isWeakOrPlaceholderSecret(cfg.AdminPassword) {
+		return fmt.Errorf("WOOPEN_ADMIN_PASSWORD 使用了弱口令或示例占位值，请修改为强随机密码")
+	}
+	if len(cfg.JWTSecret) < 32 {
+		return fmt.Errorf("WOOPEN_JWT_SECRET 未配置或长度不足 32 位")
+	}
+	if isWeakOrPlaceholderSecret(cfg.JWTSecret) {
+		return fmt.Errorf("WOOPEN_JWT_SECRET 使用了低熵字符串或示例占位值，请修改为强随机密钥")
+	}
+	return nil
+}
+
+func isWeakOrPlaceholderSecret(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	if _, bad := forbiddenPlaceholderSecrets[lower]; bad {
+		return true
+	}
+	if strings.HasPrefix(lower, "replace_with_") {
+		return true
+	}
+	return allSameRune(trimmed)
+}
+
+func allSameRune(s string) bool {
+	first, size := utf8.DecodeRuneInString(s)
+	if size == 0 {
+		return true
+	}
+	for _, r := range s[size:] {
+		if r != first {
+			return false
+		}
+	}
+	return true
 }
 
 // initWopanClient 初始化云盘客户端

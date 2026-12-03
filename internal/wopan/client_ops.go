@@ -2,7 +2,6 @@ package wopan
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/OpenListTeam/wopan-sdk-go"
 	"resty.dev/v3"
@@ -24,11 +23,12 @@ func (c *Client) DeleteBatch(ctx context.Context, dirList, fileList []string) er
 		return err
 	}
 	c.syncClientTokens(client)
+	usedAccessToken := c.GetAccessToken()
 
 	params := deleteParams{ctx: ctx, dirList: dirList, fileList: fileList}
 	err = c.deleteLocked(client, params)
 	if err != nil && isLoginFailed(err) {
-		if refreshErr := c.refreshClientLocked(client); refreshErr != nil {
+		if refreshErr := c.refreshIfNeeded(client, usedAccessToken); refreshErr != nil {
 			return refreshErr
 		}
 		err = c.deleteLocked(client, params)
@@ -43,8 +43,10 @@ type deleteParams struct {
 }
 
 func (c *Client) deleteLocked(client *wopan.WoClient, params deleteParams) error {
-	return client.DeleteFile(wopan.SpaceTypePersonal, params.dirList, params.fileList, func(req *resty.Request) {
-		req.SetContext(params.ctx)
+	return safeSDKCall(func() error {
+		return client.DeleteFile(wopan.SpaceTypePersonal, params.dirList, params.fileList, func(req *resty.Request) {
+			req.SetContext(params.ctx)
+		})
 	})
 }
 
@@ -58,28 +60,25 @@ func (c *Client) Rename(ctx context.Context, isDir bool, id, newName string) err
 		return err
 	}
 	c.syncClientTokens(client)
+	usedAccessToken := c.GetAccessToken()
 
 	_type := 1
 	if isDir {
 		_type = 0
 	}
 
-	err = c.renameLocked(client, renameParams{
+	params := renameParams{
 		ctx:  ctx,
 		typ:  _type,
 		id:   id,
 		name: newName,
-	})
+	}
+	err = c.renameLocked(client, params)
 	if err != nil && isLoginFailed(err) {
-		if refreshErr := c.refreshClientLocked(client); refreshErr != nil {
+		if refreshErr := c.refreshIfNeeded(client, usedAccessToken); refreshErr != nil {
 			return refreshErr
 		}
-		err = c.renameLocked(client, renameParams{
-			ctx:  ctx,
-			typ:  _type,
-			id:   id,
-			name: newName,
-		})
+		err = c.renameLocked(client, params)
 	}
 	return err
 }
@@ -92,8 +91,10 @@ type renameParams struct {
 }
 
 func (c *Client) renameLocked(client *wopan.WoClient, params renameParams) error {
-	return client.RenameFileOrDirectory(wopan.SpaceTypePersonal, params.typ, params.id, params.name, "", func(req *resty.Request) {
-		req.SetContext(params.ctx)
+	return safeSDKCall(func() error {
+		return client.RenameFileOrDirectory(wopan.SpaceTypePersonal, params.typ, params.id, params.name, "", func(req *resty.Request) {
+			req.SetContext(params.ctx)
+		})
 	})
 }
 
@@ -113,11 +114,12 @@ func (c *Client) MoveBatch(ctx context.Context, dirList, fileList []string, targ
 		return err
 	}
 	c.syncClientTokens(client)
+	usedAccessToken := c.GetAccessToken()
 
 	params := moveParams{ctx: ctx, dirList: dirList, fileList: fileList, targetDir: targetDirID}
 	err = c.moveLocked(client, params)
 	if err != nil && isLoginFailed(err) {
-		if refreshErr := c.refreshClientLocked(client); refreshErr != nil {
+		if refreshErr := c.refreshIfNeeded(client, usedAccessToken); refreshErr != nil {
 			return refreshErr
 		}
 		err = c.moveLocked(client, params)
@@ -141,10 +143,12 @@ func (c *Client) CopyBatch(ctx context.Context, dirList, fileList []string, targ
 		return err
 	}
 	c.syncClientTokens(client)
+	usedAccessToken := c.GetAccessToken()
+
 	params := copyParams{ctx: ctx, dirList: dirList, fileList: fileList, targetDir: targetDirID}
 	err = c.copyLocked(client, params)
 	if err != nil && isLoginFailed(err) {
-		if refreshErr := c.refreshClientLocked(client); refreshErr != nil {
+		if refreshErr := c.refreshIfNeeded(client, usedAccessToken); refreshErr != nil {
 			return refreshErr
 		}
 		err = c.copyLocked(client, params)
@@ -167,27 +171,12 @@ type copyParams struct {
 }
 
 func (c *Client) copyLocked(client *wopan.WoClient, params copyParams) error {
-	return client.CopyFile(params.dirList, params.fileList, params.targetDir,
-		wopan.SpaceTypePersonal, wopan.SpaceTypePersonal, "", "", func(req *resty.Request) {
-			req.SetContext(params.ctx)
-		})
-}
-
-func (c *Client) refreshClientLocked(client *wopan.WoClient) error {
-	accessToken, refreshToken := c.getTokens()
-	if accessToken == "" && refreshToken == "" {
-		return fmt.Errorf("刷新Token失败：未配置可用的 Token")
-	}
-	if err := client.RefreshToken(); err != nil {
-		fallbackToken := accessToken
-		if fallbackToken == "" {
-			fallbackToken = refreshToken
-		}
-		if fallbackErr := c.retryRefreshValueAsAccess(client, fallbackToken, err); fallbackErr != nil {
-			return fallbackErr
-		}
-	}
-	return nil
+	return safeSDKCall(func() error {
+		return client.CopyFile(params.dirList, params.fileList, params.targetDir,
+			wopan.SpaceTypePersonal, wopan.SpaceTypePersonal, "", "", func(req *resty.Request) {
+				req.SetContext(params.ctx)
+			})
+	})
 }
 
 type moveParams struct {
@@ -198,7 +187,9 @@ type moveParams struct {
 }
 
 func (c *Client) moveLocked(client *wopan.WoClient, params moveParams) error {
-	return client.MoveFile(params.dirList, params.fileList, params.targetDir, wopan.SpaceTypePersonal, wopan.SpaceTypePersonal, "", "", func(req *resty.Request) {
-		req.SetContext(params.ctx)
+	return safeSDKCall(func() error {
+		return client.MoveFile(params.dirList, params.fileList, params.targetDir, wopan.SpaceTypePersonal, wopan.SpaceTypePersonal, "", "", func(req *resty.Request) {
+			req.SetContext(params.ctx)
+		})
 	})
 }

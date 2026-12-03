@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"time"
 
 	"woopen/internal/model"
 
@@ -25,6 +24,11 @@ type HTTPDoer interface {
 
 // GetFileContent 通过服务端读取文件内容，避免浏览器直接请求云盘直链触发 CORS。
 func (h *Handler) GetFileContent(c *gin.Context) {
+	if h.wopanClient == nil || !h.wopanClient.IsInitialized() {
+		writeFileContentError(c, http.StatusServiceUnavailable, "云盘客户端未初始化，请先配置Token")
+		return
+	}
+
 	fid := c.Query("fid")
 	if fid == "" {
 		writeFileContentError(c, http.StatusBadRequest, "缺少 fid")
@@ -40,48 +44,48 @@ func (h *Handler) GetFileContent(c *gin.Context) {
 	writeFileContentResponse(c, content)
 }
 
-// GetShareFileContent 读取公开分享中的文本文件内容，保持分享密码校验逻辑。
+// GetShareFileContent 读取公开分享中的文本文件内容，执行统一鉴权、目录边界与配额控制。
 func (h *Handler) GetShareFileContent(c *gin.Context) {
 	code := c.Param("code")
-	fileID := shareFileID(c)
-	share, err := h.shareRepo.GetByCode(code)
-	if err != nil || !share.IsActive {
-		writeFileContentError(c, http.StatusNotFound, "分享不存在或已失效")
+	share, ok := h.authorizeShare(c, code)
+	if !ok {
 		return
 	}
 
-	if share.ExpireAt != nil && share.ExpireAt.Before(time.Now()) {
-		writeFileContentError(c, http.StatusGone, "分享已过期")
+	fileID, ok := h.resolveShareFileID(c, share, shareFileID(c))
+	if !ok {
 		return
 	}
 
-	if share.Password != "" {
-		if c.Query("pwd") != share.Password {
-			if !h.checkSharePasswordAttempt(c) {
-				return
-			}
-			h.recordSharePasswordFailure(c)
-			writeFileContentError(c, http.StatusUnauthorized, "需要密码验证")
-			return
-		}
-		h.resetSharePasswordFailures(c)
+	receipt, allowed, err := h.consumeShareDownloadQuota(c, share, fileID)
+	if err != nil {
+		writeFileContentError(c, http.StatusInternalServerError, "校验下载配额失败")
+		return
+	}
+	if !allowed {
+		writeFileContentError(c, http.StatusForbidden, "下载次数已达上限")
+		return
 	}
 
-	if fileID == "" || fileID == "0" {
-		fileID = share.TargetID
+	if h.wopanClient == nil || !h.wopanClient.IsInitialized() {
+		h.rollbackShareDownloadQuota(receipt)
+		writeFileContentError(c, http.StatusBadGateway, "云盘服务未就绪")
+		return
 	}
 
 	content, err := h.loadFileContent(c.Request.Context(), fileID)
 	if err != nil {
+		h.rollbackShareDownloadQuota(receipt)
 		writeFileContentLoadError(c, err)
 		return
 	}
 
+	h.recordShareDownloadLog(c, share.ID, receipt)
 	writeFileContentResponse(c, content)
 }
 
 func (h *Handler) loadFileContent(ctx context.Context, fileID string) ([]byte, error) {
-	downloadURL, err := h.wopanClient.GetDownloadURL(fileID)
+	downloadURL, err := h.wopanClient.GetDownloadURLCtx(ctx, fileID)
 	if err != nil {
 		return nil, fmt.Errorf("获取下载链接失败: %w", err)
 	}

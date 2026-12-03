@@ -3,12 +3,15 @@ services:
     build: .
     container_name: woopen
     ports:
-      - "10010:10010"
+      - "${WOOPEN_PORT:-10010}:10010"
     volumes:
       - ./data:/data
     environment:
-      - WOOPEN_ADMIN_PASSWORD=your_secure_password
-      - WOOPEN_JWT_SECRET=replace_with_a_random_secret_at_least_32_chars
-      - WOOPEN_SITE_URL=https://your-domain.com
-      - TZ=Asia/Shanghai
+      - WOOPEN_ADMIN_PASSWORD=${WOOPEN_ADMIN_PASSWORD:?请在 .env 中配置至少12位的 WOOPEN_ADMIN_PASSWORD}
+      - WOOPEN_JWT_SECRET=${WOOPEN_JWT_SECRET:?请在 .env 中配置至少32位的 WOOPEN_JWT_SECRET}
+      - WOOPEN_SITE_URL=${WOOPEN_SITE_URL:-http://localhost:10010}
+      - WOOPEN_TRUSTED_PROXIES=${WOOPEN_TRUSTED_PROXIES:-}
+      - WOOPEN_MAX_UPLOAD_MB=${WOOPEN_MAX_UPLOAD_MB:-}
+      - WOOPEN_ALLOW_INTERNAL_WEBHOOK=${WOOPEN_ALLOW_INTERNAL_WEBHOOK:-}
+      - TZ=${TZ:-Asia/Shanghai}
     restart: unless-stopped

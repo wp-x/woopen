@@ -1,6 +1,9 @@
 package webdav
 
-import "sync"
+import (
+	"fmt"
+	"sync"
+)
 
 // singleGroup 是最小化的 singleflight：并发相同 key 的调用只执行一次 fn，
 // 其余调用等待并复用同一结果。避免 WebDAV 突发请求把联通 API 打爆。
@@ -32,11 +35,14 @@ func (g *singleGroup) Do(key string, fn func() (interface{}, error)) (interface{
 	g.m[key] = c
 	g.mu.Unlock()
 
-	// 用 defer 保证即便 fn panic，也会释放等待者并清理 key，
-	// 否则该 key 会永久留在 map 且 wg 不归零，后续同 key 请求全部死锁。
+	// 捕获 panic 并转为错误，确保所有等待者收到明确错误而非 (nil, nil)，并释放 key 防止死锁。
 	func() {
 		defer c.wg.Done()
 		defer func() {
+			if r := recover(); r != nil {
+				c.val = nil
+				c.err = fmt.Errorf("singleflight panic: %v", r)
+			}
 			g.mu.Lock()
 			delete(g.m, key)
 			g.mu.Unlock()

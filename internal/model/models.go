@@ -56,6 +56,9 @@ type Settings struct {
 	DirectAllowEmptyReferer bool   `json:"direct_allow_empty_referer"` // 允许空 Referer（默认开）
 	DirectRateLimit         int    `json:"direct_rate_limit"`          // 每 IP 每分钟上限，0=不限
 	DirectRejectPlaceholder bool   `json:"direct_reject_placeholder"`  // 拒绝时返回占位图
+	// 安全与会话持久化（不输出到 JSON）
+	AdminPasswordHash string `json:"-"` // 管理员密码 bcrypt 哈希
+	TokenVersion      int    `json:"-"` // JWT 会话版本号，修改密码后递增
 }
 
 // MonitorStatus 监控状态

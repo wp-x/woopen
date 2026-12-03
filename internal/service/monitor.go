@@ -1,9 +1,9 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"log"
-	"strings"
 	"sync"
 	"time"
 	"woopen/internal/model"
@@ -18,11 +18,19 @@ type MonitorService struct {
 	wopanClient  *wopan.Client
 	notifier     *Notifier
 
-	mu           sync.RWMutex
-	running      bool
-	stopCh       chan struct{}
-	interval     time.Duration
+	lifecycleMu sync.Mutex // 串行化 Start/Stop，消除并发启停交错
+
+	mu       sync.RWMutex
+	running  bool
+	stopCh   chan struct{}
+	resetCh  chan struct{}
+	doneCh   chan struct{}
+	interval time.Duration
+
+	// checkMu 串行保护定时检查、手动检查以及通知状态（lastNotified / alerted）
+	checkMu      sync.Mutex
 	lastNotified time.Time // 上次通知时间，避免重复通知
+	alerted      bool      // 是否已触发失效告警，用于判断是否需要发送恢复通知
 }
 
 // NewMonitorService 创建监控服务
@@ -43,30 +51,50 @@ func NewMonitorService(
 
 // Start 启动监控服务
 func (m *MonitorService) Start() {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	m.mu.Lock()
 	if m.running {
 		m.mu.Unlock()
 		return
 	}
+	stopCh := make(chan struct{})
+	resetCh := make(chan struct{}, 1)
+	doneCh := make(chan struct{})
+	m.stopCh = stopCh
+	m.resetCh = resetCh
+	m.doneCh = doneCh
 	m.running = true
-	m.stopCh = make(chan struct{})
 	m.mu.Unlock()
 
-	go m.run()
+	go m.run(stopCh, resetCh, doneCh)
 	log.Println("[Monitor] 账号监控服务已启动")
 }
 
-// Stop 停止监控服务
+// Stop 停止监控服务并等待后台协程退出
 func (m *MonitorService) Stop() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
 
+	m.mu.Lock()
 	if !m.running {
+		m.mu.Unlock()
 		return
 	}
+	stopCh := m.stopCh
+	doneCh := m.doneCh
+	m.mu.Unlock()
 
-	close(m.stopCh)
+	close(stopCh)
+	<-doneCh
+
+	m.mu.Lock()
 	m.running = false
+	m.stopCh = nil
+	m.resetCh = nil
+	m.doneCh = nil
+	m.mu.Unlock()
 	log.Println("[Monitor] 账号监控服务已停止")
 }
 
@@ -77,14 +105,33 @@ func (m *MonitorService) IsRunning() bool {
 	return m.running
 }
 
-// SetInterval 设置检查间隔
+// SetInterval 设置检查间隔（运行中立即唤醒定时器生效）
 func (m *MonitorService) SetInterval(seconds int) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	if seconds < 60 {
 		seconds = 60 // 最小1分钟
 	}
+	m.mu.Lock()
 	m.interval = time.Duration(seconds) * time.Second
+	resetCh := m.resetCh
+	running := m.running
+	m.mu.Unlock()
+
+	if running && resetCh != nil {
+		select {
+		case resetCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (m *MonitorService) getInterval() time.Duration {
+	m.mu.RLock()
+	interval := m.interval
+	m.mu.RUnlock()
+	if interval < time.Minute {
+		return time.Minute
+	}
+	return interval
 }
 
 // SetWopanClient 更新 WoPan 客户端
@@ -95,26 +142,57 @@ func (m *MonitorService) SetWopanClient(client *wopan.Client) {
 }
 
 // run 监控主循环
-func (m *MonitorService) run() {
+func (m *MonitorService) run(stopCh <-chan struct{}, resetCh <-chan struct{}, doneCh chan<- struct{}) {
+	defer close(doneCh)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-stopCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
 	// 首次启动时立即检查一次
-	m.check()
+	m.checkCtx(ctx)
+
+	timer := time.NewTimer(m.getInterval())
+	defer timer.Stop()
 
 	for {
-		m.mu.RLock()
-		interval := m.interval
-		m.mu.RUnlock()
-
 		select {
-		case <-m.stopCh:
+		case <-stopCh:
 			return
-		case <-time.After(interval):
-			m.check()
+		case <-resetCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(m.getInterval())
+		case <-timer.C:
+			m.checkCtx(ctx)
+			timer.Reset(m.getInterval())
 		}
 	}
 }
 
 // check 执行一次检查
 func (m *MonitorService) check() {
+	m.checkCtx(context.Background())
+}
+
+func (m *MonitorService) checkCtx(ctx context.Context) {
+	m.checkMu.Lock()
+	defer m.checkMu.Unlock()
+
+	if ctx.Err() != nil {
+		return
+	}
+
 	m.mu.RLock()
 	client := m.wopanClient
 	m.mu.RUnlock()
@@ -140,8 +218,11 @@ func (m *MonitorService) check() {
 		status = &model.MonitorStatus{}
 	}
 
-	// 使用轻量级检测方式，带重试机制
-	checkErr := m.validateToken(client)
+	// 使用轻量级检测方式，带重试机制（统一复用 wopan.ValidateTokenWithRetry）
+	checkErr := m.validateToken(ctx, client)
+	if ctx.Err() != nil {
+		return
+	}
 
 	now := time.Now()
 	status.LastCheckAt = now
@@ -175,17 +256,18 @@ func (m *MonitorService) check() {
 		if settings.NotifyEnabled && status.ConsecutiveFailures >= 3 && time.Since(m.lastNotified) > time.Hour {
 			m.notifier.NotifyTokenInvalid(notifyConfig, checkErr.Error())
 			m.lastNotified = now
+			m.alerted = true
 		}
 	} else {
-		// Token 有效
-		wasInvalid := !status.TokenValid || status.ConsecutiveFailures > 0
+		// 仅在之前已触发过告警（或连续失败 >= 3）后恢复才发送恢复通知，避免瞬时抖动刷屏
+		shouldNotifyRecovery := m.alerted || status.ConsecutiveFailures >= 3
 
 		status.TokenValid = true
 		status.LastError = ""
 		status.ConsecutiveFailures = 0
+		m.alerted = false
 
-		// 如果之前是失效状态，现在恢复了，发送恢复通知
-		if wasInvalid && settings.NotifyEnabled {
+		if shouldNotifyRecovery && settings.NotifyEnabled {
 			m.notifier.NotifyTokenRefreshed(notifyConfig)
 			m.lastNotified = now
 		}
@@ -199,54 +281,9 @@ func (m *MonitorService) check() {
 	}
 }
 
-// validateToken 验证 Token 有效性（带重试机制）
-func (m *MonitorService) validateToken(client *wopan.Client) error {
-	maxRetries := 2
-	retryDelay := 2 * time.Second
-
-	for i := 0; i <= maxRetries; i++ {
-		if i > 0 {
-			log.Printf("[Monitor] Token 检查重试 %d/%d\n", i, maxRetries)
-			time.Sleep(retryDelay)
-		}
-
-		// 使用轻量级的文件列表查询来验证 Token
-		// 只获取1个文件，减少 API 负担
-		_, err := client.ListFiles("0", 1, 1)
-
-		if err == nil {
-			// 检查成功
-			return nil
-		}
-
-		// 判断是否为真正的 Token 失效错误
-		if isTokenInvalidError(err) {
-			// 确认是 Token 失效，不再重试
-			return err
-		}
-
-		// 其他错误（如网络问题、临时限流等），继续重试
-		log.Printf("[Monitor] 检查遇到临时错误: %v\n", err)
-	}
-
-	// 重试后仍然失败，但不是 Token 失效错误，返回最后一次错误
-	_, lastErr := client.ListFiles("0", 1, 1)
-	return lastErr
-}
-
-// isTokenInvalidError 判断是否为 Token 失效错误
-func isTokenInvalidError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	// 只有明确的 Token 失效错误码才判定为失效
-	return strings.Contains(msg, "rsp_code: 8005") ||
-		strings.Contains(msg, "rsp_code: 1001") ||
-		strings.Contains(msg, "登录失败") ||
-		strings.Contains(msg, "无效的令牌") ||
-		strings.Contains(msg, "token已过期") ||
-		strings.Contains(msg, "token invalid")
+// validateToken 验证 Token 有效性（带有限次重试，无多余请求）
+func (m *MonitorService) validateToken(ctx context.Context, client *wopan.Client) error {
+	return wopan.ValidateTokenWithRetry(ctx, client)
 }
 
 // CheckNow 立即执行一次检查

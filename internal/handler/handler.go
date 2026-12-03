@@ -3,13 +3,18 @@ package handler
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"image/png"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +29,15 @@ import (
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
 )
+
+const (
+	defaultMaxUploadBytes     int64 = 10240 * 1024 * 1024
+	maxConcurrentUploads            = 3
+	maxUploadIDLength               = 64
+	minAdminPasswordLength          = 12
+)
+
+var reShareCode = regexp.MustCompile(`^[a-zA-Z0-9_-]{3,64}$`)
 
 // MonitorServiceInterface 监控服务接口
 type MonitorServiceInterface interface {
@@ -46,7 +60,12 @@ type Handler struct {
 	monitorRepo         *repository.MonitorRepository
 	notificationLogRepo *repository.NotificationLogRepository
 	wopanClient         *wopan.Client
+	adminMu             sync.RWMutex
 	adminPassword       string
+	siteURL             string
+	maxUploadBytes      int64
+	trustedNets         []*net.IPNet
+	onCacheInvalidate   func()
 	monitorService      MonitorServiceInterface
 	listCache           ListCache
 	httpClient          HTTPDoer
@@ -54,6 +73,10 @@ type Handler struct {
 	directLimiter       *directRateLimiter
 	loginLimiter        *loginFailureLimiter
 	shareLimiter        *sharePasswordLimiter
+	shareScope          *shareScopeCache
+	quotaMu             sync.Mutex
+	quotaDeduper        *downloadQuotaDeduper
+	uploadSem           chan struct{}
 
 	// uploadProgress holds best-effort server-side upload progress keyed by upload_id.
 	// Used by the admin UI polling endpoint to show real progress during Upload2C.
@@ -69,6 +92,10 @@ type HandlerOptions struct {
 	NotificationLogRepo *repository.NotificationLogRepository
 	WopanClient         *wopan.Client
 	AdminPassword       string
+	SiteURL             string
+	MaxUploadBytes      int64
+	TrustedProxies      []string
+	OnCacheInvalidate   func()
 	ListCache           ListCache
 	HTTPClient          HTTPDoer
 }
@@ -81,6 +108,10 @@ func NewHandler(opts HandlerOptions) *Handler {
 	if opts.HTTPClient == nil {
 		panic("http client is required")
 	}
+	maxUpload := opts.MaxUploadBytes
+	if maxUpload <= 0 {
+		maxUpload = defaultMaxUploadBytes
+	}
 	return &Handler{
 		settingsRepo:        opts.SettingsRepo,
 		shareRepo:           opts.ShareRepo,
@@ -89,17 +120,71 @@ func NewHandler(opts HandlerOptions) *Handler {
 		notificationLogRepo: opts.NotificationLogRepo,
 		wopanClient:         opts.WopanClient,
 		adminPassword:       opts.AdminPassword,
+		siteURL:             opts.SiteURL,
+		maxUploadBytes:      maxUpload,
+		trustedNets:         parseTrustedProxies(opts.TrustedProxies),
+		onCacheInvalidate:   opts.OnCacheInvalidate,
 		listCache:           opts.ListCache,
 		httpClient:          opts.HTTPClient,
 		directCache:         NewDirectURLCache(DefaultDirectURLCacheTTL),
 		directLimiter:       newDirectRateLimiter(),
 		loginLimiter:        newLoginFailureLimiter(),
 		shareLimiter:        newSharePasswordLimiter(),
+		shareScope:          newShareScopeCache(),
+		quotaDeduper:        newDownloadQuotaDeduper(),
+		uploadSem:           make(chan struct{}, maxConcurrentUploads),
 	}
 }
 
 func sharePasswordKey(c *gin.Context) string {
-	return c.RemoteIP() + "|" + c.Param("code")
+	return c.ClientIP() + "|" + c.Param("code")
+}
+
+func clampPagination(page, pageSize, defaultSize int) (int, int) {
+	if page < 1 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = defaultSize
+	}
+	if pageSize > 200 {
+		pageSize = 200
+	}
+	return page, pageSize
+}
+
+func (h *Handler) invalidateWebDAVCache() {
+	if h.onCacheInvalidate != nil {
+		h.onCacheInvalidate()
+	}
+}
+
+func (h *Handler) invalidateAllCaches() {
+	h.listCache.InvalidateAll()
+	h.directCache.InvalidateAll()
+	h.shareScope.InvalidateAll()
+	h.invalidateWebDAVCache()
+}
+
+// VerifyAdminPassword 校验管理员密码：优先使用数据库持久化的 bcrypt 哈希，未修改过时用常量时间比对初始密码。
+func (h *Handler) VerifyAdminPassword(password string) bool {
+	if h.settingsRepo != nil {
+		settings, err := h.settingsRepo.Get()
+		if err != nil {
+			log.Printf("[Auth] 读取设置失败，拒绝认证: %v", err)
+			return false
+		}
+		if settings != nil && settings.AdminPasswordHash != "" {
+			return bcrypt.CompareHashAndPassword([]byte(settings.AdminPasswordHash), []byte(password)) == nil
+		}
+	}
+	h.adminMu.RLock()
+	expected := h.adminPassword
+	h.adminMu.RUnlock()
+	if expected == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(password), []byte(expected)) == 1
 }
 
 func (h *Handler) checkSharePasswordAttempt(c *gin.Context) bool {
@@ -135,7 +220,7 @@ func (h *Handler) SetWopanClient(client *wopan.Client) {
 func (h *Handler) GetSiteConfig(c *gin.Context) {
 	settings, err := h.settingsRepo.Get()
 	if err != nil {
-		baseURL := requestBaseURL(c)
+		baseURL := h.requestBaseURL(c)
 		// 返回默认值
 		c.JSON(http.StatusOK, model.APIResponse{
 			Code:    0,
@@ -157,7 +242,7 @@ func (h *Handler) GetSiteConfig(c *gin.Context) {
 		return
 	}
 
-	baseURL := requestBaseURL(c)
+	baseURL := h.requestBaseURL(c)
 	c.JSON(http.StatusOK, model.APIResponse{
 		Code:    0,
 		Message: "success",
@@ -181,7 +266,7 @@ func (h *Handler) GetSiteConfig(c *gin.Context) {
 
 // Login 管理员登录
 func (h *Handler) Login(c *gin.Context) {
-	clientIP := c.RemoteIP()
+	clientIP := c.ClientIP()
 	if !h.loginLimiter.allow(clientIP) {
 		c.Header("Retry-After", "900")
 		c.JSON(http.StatusTooManyRequests, model.APIResponse{Code: 429, Message: "登录尝试过多，请稍后再试"})
@@ -198,7 +283,7 @@ func (h *Handler) Login(c *gin.Context) {
 	}
 
 	// 验证密码
-	if req.Password != h.adminPassword {
+	if !h.VerifyAdminPassword(req.Password) {
 		h.loginLimiter.recordFailure(clientIP)
 		c.JSON(http.StatusUnauthorized, model.APIResponse{
 			Code:    401,
@@ -245,13 +330,14 @@ func (h *Handler) ListFiles(c *gin.Context) {
 	dirID := c.Query("dir_id")
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "50"))
+	page, pageSize = clampPagination(page, pageSize, 50)
 	req := ListRequest{
 		DirID:    dirID,
 		Page:     page,
 		PageSize: pageSize,
 	}
 
-	if !h.wopanClient.IsInitialized() {
+	if h.wopanClient == nil || !h.wopanClient.IsInitialized() {
 		c.JSON(http.StatusServiceUnavailable, model.APIResponse{
 			Code:    503,
 			Message: "云盘客户端未初始化，请先配置Token",
@@ -271,7 +357,11 @@ func (h *Handler) ListFiles(c *gin.Context) {
 		return
 	}
 
-	files, err := h.wopanClient.ListFiles(dirID, page, pageSize)
+	files, err := h.wopanClient.ListFilesCtx(c.Request.Context(), wopan.ListFilesOptions{
+		DirID:    dirID,
+		Page:     page,
+		PageSize: pageSize,
+	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, model.APIResponse{
 			Code:    500,
@@ -308,6 +398,10 @@ type renameFileRequest struct {
 }
 
 func (h *Handler) DeleteFiles(c *gin.Context) {
+	if h.wopanClient == nil || !h.wopanClient.IsInitialized() {
+		fileOperationError(c, http.StatusServiceUnavailable, "云盘客户端未初始化，请先配置Token")
+		return
+	}
 	var req fileOperationRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		fileOperationError(c, http.StatusBadRequest, "请求参数错误: "+err.Error())
@@ -318,11 +412,15 @@ func (h *Handler) DeleteFiles(c *gin.Context) {
 		fileOperationError(c, http.StatusBadGateway, "删除失败: "+err.Error())
 		return
 	}
-	h.listCache.InvalidateAll()
+	h.invalidateAllCaches()
 	c.JSON(http.StatusOK, model.APIResponse{Code: 0, Message: "删除成功"})
 }
 
 func (h *Handler) RenameFile(c *gin.Context) {
+	if h.wopanClient == nil || !h.wopanClient.IsInitialized() {
+		fileOperationError(c, http.StatusServiceUnavailable, "云盘客户端未初始化，请先配置Token")
+		return
+	}
 	var req renameFileRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		fileOperationError(c, http.StatusBadRequest, "请求参数错误: "+err.Error())
@@ -338,6 +436,8 @@ func (h *Handler) RenameFile(c *gin.Context) {
 		return
 	}
 	h.listCache.InvalidateAll()
+	h.shareScope.InvalidateAll()
+	h.invalidateWebDAVCache()
 	c.JSON(http.StatusOK, model.APIResponse{Code: 0, Message: "重命名成功"})
 }
 
@@ -350,6 +450,10 @@ func (h *Handler) CopyFiles(c *gin.Context) {
 }
 
 func (h *Handler) handleCopyMove(c *gin.Context, copyMode bool) {
+	if h.wopanClient == nil || !h.wopanClient.IsInitialized() {
+		fileOperationError(c, http.StatusServiceUnavailable, "云盘客户端未初始化，请先配置Token")
+		return
+	}
 	var req fileOperationRequest
 	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.TargetDirID) == "" {
 		fileOperationError(c, http.StatusBadRequest, "必须提供目标目录")
@@ -369,6 +473,8 @@ func (h *Handler) handleCopyMove(c *gin.Context, copyMode bool) {
 		return
 	}
 	h.listCache.InvalidateAll()
+	h.shareScope.InvalidateAll()
+	h.invalidateWebDAVCache()
 	c.JSON(http.StatusOK, model.APIResponse{Code: 0, Message: "操作成功"})
 }
 
@@ -391,6 +497,13 @@ func fileOperationError(c *gin.Context, status int, message string) {
 
 // GetFileLink 获取文件下载直链（仅文件）
 func (h *Handler) GetFileLink(c *gin.Context) {
+	if h.wopanClient == nil || !h.wopanClient.IsInitialized() {
+		c.JSON(http.StatusServiceUnavailable, model.APIResponse{
+			Code:    503,
+			Message: "云盘客户端未初始化，请先配置Token",
+		})
+		return
+	}
 	fid := c.Query("fid")
 	if fid == "" {
 		c.JSON(http.StatusBadRequest, model.APIResponse{
@@ -400,7 +513,7 @@ func (h *Handler) GetFileLink(c *gin.Context) {
 		return
 	}
 
-	downloadURL, err := h.wopanClient.GetDownloadURL(fid)
+	downloadURL, err := h.wopanClient.GetDownloadURLCtx(c.Request.Context(), fid)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, model.APIResponse{
 			Code:    500,
@@ -420,7 +533,7 @@ func (h *Handler) GetFileLink(c *gin.Context) {
 
 // UploadFile 上传文件
 func (h *Handler) UploadFile(c *gin.Context) {
-	if !h.wopanClient.IsInitialized() {
+	if h.wopanClient == nil || !h.wopanClient.IsInitialized() {
 		c.JSON(http.StatusServiceUnavailable, model.APIResponse{
 			Code:    503,
 			Message: "云盘客户端未初始化，请先配置Token",
@@ -428,11 +541,31 @@ func (h *Handler) UploadFile(c *gin.Context) {
 		return
 	}
 
+	select {
+	case h.uploadSem <- struct{}{}:
+		defer func() { <-h.uploadSem }()
+	default:
+		c.JSON(http.StatusTooManyRequests, model.APIResponse{
+			Code:    429,
+			Message: "当前并发上传已达上限，请稍后再试",
+		})
+		return
+	}
+
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, h.maxUploadBytes)
+
 	// 获取父目录ID
 	parentID := c.PostForm("parent_id")
 
 	// upload_id 由前端生成并随表单上传，用于轮询进度；为空时服务端兜底生成。
 	uploadID := c.PostForm("upload_id")
+	if len(uploadID) > maxUploadIDLength {
+		c.JSON(http.StatusBadRequest, model.APIResponse{
+			Code:    400,
+			Message: "upload_id 长度不能超过 64 位",
+		})
+		return
+	}
 	if uploadID == "" {
 		b := make([]byte, 16)
 		if _, err := rand.Read(b); err == nil {
@@ -446,6 +579,14 @@ func (h *Handler) UploadFile(c *gin.Context) {
 	// 获取上传的文件
 	file, header, err := c.Request.FormFile("file")
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, model.APIResponse{
+				Code:    413,
+				Message: "上传文件超过允许的最大体积限制",
+			})
+			return
+		}
 		c.JSON(http.StatusBadRequest, model.APIResponse{
 			Code:    400,
 			Message: "获取上传文件失败: " + err.Error(),
@@ -454,10 +595,16 @@ func (h *Handler) UploadFile(c *gin.Context) {
 	}
 	defer file.Close()
 
-	// 初始化进度条目（best-effort：仅内存态）
+	// 初始化进度条目（best-effort：仅内存态），通过 defer 保证即便 panic 也会在 2 分钟后清理
 	entry := &uploadProgressEntry{}
 	entry.setUploading(header.Filename, parentID, header.Size)
 	h.uploadProgress.Store(uploadID, entry)
+	defer func() {
+		id := uploadID
+		time.AfterFunc(2*time.Minute, func() {
+			h.uploadProgress.Delete(id)
+		})
+	}()
 
 	// 上传文件
 	fileInfo, err := h.wopanClient.UploadFile(
@@ -473,11 +620,6 @@ func (h *Handler) UploadFile(c *gin.Context) {
 	)
 	if err != nil {
 		entry.setDone("failed", err)
-		// 避免 map 长期增长：失败后短暂保留，便于前端拿到错误信息。
-		time.AfterFunc(2*time.Minute, func() {
-			h.uploadProgress.Delete(uploadID)
-		})
-
 		c.JSON(http.StatusInternalServerError, model.APIResponse{
 			Code:    500,
 			Message: "上传文件失败: " + err.Error(),
@@ -486,10 +628,8 @@ func (h *Handler) UploadFile(c *gin.Context) {
 	}
 
 	entry.setDone("success", nil)
-	time.AfterFunc(2*time.Minute, func() {
-		h.uploadProgress.Delete(uploadID)
-	})
 	h.listCache.InvalidateDir(parentID)
+	h.invalidateWebDAVCache()
 
 	c.Header("X-Upload-Id", uploadID)
 	c.JSON(http.StatusOK, model.APIResponse{
@@ -501,7 +641,7 @@ func (h *Handler) UploadFile(c *gin.Context) {
 
 // CreateDirectory 创建目录
 func (h *Handler) CreateDirectory(c *gin.Context) {
-	if !h.wopanClient.IsInitialized() {
+	if h.wopanClient == nil || !h.wopanClient.IsInitialized() {
 		c.JSON(http.StatusServiceUnavailable, model.APIResponse{
 			Code:    503,
 			Message: "云盘客户端未初始化，请先配置Token",
@@ -522,7 +662,7 @@ func (h *Handler) CreateDirectory(c *gin.Context) {
 		return
 	}
 
-	fileInfo, err := h.wopanClient.CreateDirectory(req.ParentID, req.Name)
+	fileInfo, err := h.wopanClient.CreateDirectoryCtx(c.Request.Context(), req.ParentID, req.Name)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, model.APIResponse{
 			Code:    500,
@@ -531,6 +671,7 @@ func (h *Handler) CreateDirectory(c *gin.Context) {
 		return
 	}
 	h.listCache.InvalidateDir(req.ParentID)
+	h.invalidateWebDAVCache()
 
 	c.JSON(http.StatusOK, model.APIResponse{
 		Code:    0,
@@ -541,11 +682,28 @@ func (h *Handler) CreateDirectory(c *gin.Context) {
 
 // ===================== 分享管理 =====================
 
-// generateShareCode 生成随机分享码
-func generateShareCode() string {
-	bytes := make([]byte, 4)
-	rand.Read(bytes)
-	return hex.EncodeToString(bytes)
+// generateShareCode 生成 12 位随机 hex 分享码（6 字节密码学随机数）
+func generateShareCode() (string, error) {
+	buf := make([]byte, 6)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func isValidShareCode(code string) bool {
+	return reShareCode.MatchString(code)
+}
+
+func parseOptionalExpireAt(raw string) (*time.Time, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
 }
 
 func directShareEnabled(targetType string, requested bool) bool {
@@ -563,14 +721,37 @@ func (h *Handler) CreateShare(c *gin.Context) {
 		return
 	}
 
-	// 生成或使用自定义分享码
-	shareCode := req.ShareCode
-	if shareCode == "" {
-		shareCode = generateShareCode()
+	// 生成或校验自定义分享码
+	shareCode := strings.TrimSpace(req.ShareCode)
+	if shareCode != "" {
+		if !isValidShareCode(shareCode) {
+			c.JSON(http.StatusBadRequest, model.APIResponse{
+				Code:    400,
+				Message: "分享码格式无效，仅允许 3-64 位字母、数字、下划线或连字符",
+			})
+			return
+		}
+	} else {
+		var err error
+		shareCode, err = generateShareCode()
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, model.APIResponse{
+				Code:    500,
+				Message: "生成分享码失败",
+			})
+			return
+		}
 	}
 
 	// 检查分享码是否已存在
-	exists, _ := h.shareRepo.CodeExists(shareCode)
+	exists, err := h.shareRepo.CodeExists(shareCode)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, model.APIResponse{
+			Code:    500,
+			Message: "校验分享码失败",
+		})
+		return
+	}
 	if exists {
 		c.JSON(http.StatusBadRequest, model.APIResponse{
 			Code:    400,
@@ -580,12 +761,13 @@ func (h *Handler) CreateShare(c *gin.Context) {
 	}
 
 	// 解析过期时间
-	var expireAt *time.Time
-	if req.ExpireAt != "" {
-		t, err := time.Parse(time.RFC3339, req.ExpireAt)
-		if err == nil {
-			expireAt = &t
-		}
+	expireAt, err := parseOptionalExpireAt(req.ExpireAt)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, model.APIResponse{
+			Code:    400,
+			Message: "过期时间格式无效，请使用 RFC3339 格式",
+		})
+		return
 	}
 
 	isDirect := directShareEnabled(req.TargetType, req.IsDirect)
@@ -628,6 +810,7 @@ func (h *Handler) CreateShare(c *gin.Context) {
 func (h *Handler) ListShares(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
+	page, pageSize = clampPagination(page, pageSize, 20)
 
 	shares, total, err := h.shareRepo.List(page, pageSize)
 	if err != nil {
@@ -652,7 +835,14 @@ func (h *Handler) ListShares(c *gin.Context) {
 
 // UpdateShare 更新分享
 func (h *Handler) UpdateShare(c *gin.Context) {
-	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		c.JSON(http.StatusBadRequest, model.APIResponse{
+			Code:    400,
+			Message: "无效的分享ID",
+		})
+		return
+	}
 
 	share, err := h.shareRepo.GetByID(id)
 	if err != nil {
@@ -680,8 +870,23 @@ func (h *Handler) UpdateShare(c *gin.Context) {
 		return
 	}
 
-	if req.ShareCode != "" && req.ShareCode != share.ShareCode {
-		exists, _ := h.shareRepo.CodeExists(req.ShareCode)
+	newCode := strings.TrimSpace(req.ShareCode)
+	if newCode != "" && newCode != share.ShareCode {
+		if !isValidShareCode(newCode) {
+			c.JSON(http.StatusBadRequest, model.APIResponse{
+				Code:    400,
+				Message: "分享码格式无效，仅允许 3-64 位字母、数字、下划线或连字符",
+			})
+			return
+		}
+		exists, err := h.shareRepo.CodeExists(newCode)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, model.APIResponse{
+				Code:    500,
+				Message: "校验分享码失败",
+			})
+			return
+		}
 		if exists {
 			c.JSON(http.StatusBadRequest, model.APIResponse{
 				Code:    400,
@@ -689,8 +894,18 @@ func (h *Handler) UpdateShare(c *gin.Context) {
 			})
 			return
 		}
-		share.ShareCode = req.ShareCode
+		share.ShareCode = newCode
 	}
+
+	expireAt, err := parseOptionalExpireAt(req.ExpireAt)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, model.APIResponse{
+			Code:    400,
+			Message: "过期时间格式无效，请使用 RFC3339 格式",
+		})
+		return
+	}
+	share.ExpireAt = expireAt
 
 	share.Password = req.Password
 	share.Description = req.Description
@@ -707,15 +922,6 @@ func (h *Handler) UpdateShare(c *gin.Context) {
 	// 直连模式无法交互输入密码，强制清空
 	if share.IsDirect {
 		share.Password = ""
-	}
-
-	if req.ExpireAt != "" {
-		t, err := time.Parse(time.RFC3339, req.ExpireAt)
-		if err == nil {
-			share.ExpireAt = &t
-		}
-	} else {
-		share.ExpireAt = nil
 	}
 
 	if err := h.shareRepo.Update(share); err != nil {
@@ -735,7 +941,14 @@ func (h *Handler) UpdateShare(c *gin.Context) {
 
 // DeleteShare 删除分享
 func (h *Handler) DeleteShare(c *gin.Context) {
-	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		c.JSON(http.StatusBadRequest, model.APIResponse{
+			Code:    400,
+			Message: "无效的分享ID",
+		})
+		return
+	}
 
 	if err := h.shareRepo.Delete(id); err != nil {
 		c.JSON(http.StatusInternalServerError, model.APIResponse{
@@ -784,18 +997,21 @@ func (h *Handler) AccessShare(c *gin.Context) {
 		return
 	}
 
-	// 检查是否需要密码
+	// 检查是否需要密码（已持有有效签名 Cookie 时告知前端无需重新输入）
 	needPassword := share.Password != ""
+	authorized := !needPassword || h.verifyShareCookie(c, share)
 
 	// 记录访问日志
-	h.shareRepo.IncrementViewCount(share.ID)
-	h.accessLogRepo.Create(&model.AccessLog{
-		ShareID:   share.ID,
-		Action:    "view",
-		IPAddress: c.ClientIP(),
-		UserAgent: c.GetHeader("User-Agent"),
-		Referer:   c.GetHeader("Referer"),
-	})
+	_ = h.shareRepo.IncrementViewCount(share.ID)
+	if h.accessLogRepo != nil {
+		_ = h.accessLogRepo.Create(&model.AccessLog{
+			ShareID:   share.ID,
+			Action:    "view",
+			IPAddress: c.ClientIP(),
+			UserAgent: c.GetHeader("User-Agent"),
+			Referer:   c.GetHeader("Referer"),
+		})
+	}
 
 	// 计算剩余下载次数
 	var remainingDownloads int64 = -1 // -1 表示不限制
@@ -816,6 +1032,7 @@ func (h *Handler) AccessShare(c *gin.Context) {
 			"target_type":         share.TargetType,
 			"target_name":         share.TargetName,
 			"need_password":       needPassword,
+			"authorized":          authorized,
 			"max_downloads":       share.MaxDownloads,
 			"download_count":      share.DownloadCount,
 			"remaining_downloads": remainingDownloads,
@@ -824,7 +1041,7 @@ func (h *Handler) AccessShare(c *gin.Context) {
 	})
 }
 
-// VerifySharePassword 验证分享密码
+// VerifySharePassword 验证分享密码并签发 HttpOnly HMAC Cookie
 func (h *Handler) VerifySharePassword(c *gin.Context) {
 	code := c.Param("code")
 	if !h.checkSharePasswordAttempt(c) {
@@ -843,15 +1060,23 @@ func (h *Handler) VerifySharePassword(c *gin.Context) {
 	}
 
 	share, err := h.shareRepo.GetByCode(code)
-	if err != nil {
+	if err != nil || share == nil || !share.IsActive {
 		c.JSON(http.StatusNotFound, model.APIResponse{
 			Code:    404,
-			Message: "分享不存在",
+			Message: "分享不存在或已失效",
 		})
 		return
 	}
 
-	if share.Password != req.Password {
+	if share.ExpireAt != nil && share.ExpireAt.Before(time.Now()) {
+		c.JSON(http.StatusGone, model.APIResponse{
+			Code:    410,
+			Message: "分享已过期",
+		})
+		return
+	}
+
+	if !constantTimeStringEqual(share.Password, req.Password) {
 		h.recordSharePasswordFailure(c)
 		c.JSON(http.StatusUnauthorized, model.APIResponse{
 			Code:    401,
@@ -860,6 +1085,7 @@ func (h *Handler) VerifySharePassword(c *gin.Context) {
 		return
 	}
 	h.resetSharePasswordFailures(c)
+	h.setShareAuthCookie(c, share)
 
 	c.JSON(http.StatusOK, model.APIResponse{
 		Code:    0,
@@ -883,45 +1109,25 @@ func shareFileID(c *gin.Context) string {
 // DownloadShare 下载分享文件（302重定向）
 func (h *Handler) DownloadShare(c *gin.Context) {
 	code := c.Param("code")
-	fileID := shareFileID(c)
-
-	share, err := h.shareRepo.GetByCode(code)
-	if err != nil || !share.IsActive {
-		c.JSON(http.StatusNotFound, model.APIResponse{
-			Code:    404,
-			Message: "分享不存在或已失效",
-		})
+	share, ok := h.authorizeShare(c, code)
+	if !ok {
 		return
 	}
 
-	// 检查过期
-	if share.ExpireAt != nil && share.ExpireAt.Before(time.Now()) {
-		c.JSON(http.StatusGone, model.APIResponse{
-			Code:    410,
-			Message: "分享已过期",
-		})
+	fileID, ok := h.resolveShareFileID(c, share, shareFileID(c))
+	if !ok {
 		return
 	}
 
-	// 验证密码（通过Cookie或Header）
-	if share.Password != "" {
-		pwd := c.Query("pwd")
-		if pwd != share.Password {
-			if !h.checkSharePasswordAttempt(c) {
-				return
-			}
-			h.recordSharePasswordFailure(c)
-			c.JSON(http.StatusUnauthorized, model.APIResponse{
-				Code:    401,
-				Message: "需要密码验证",
-			})
-			return
-		}
-		h.resetSharePasswordFailures(c)
+	receipt, allowed, err := h.consumeShareDownloadQuota(c, share, fileID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, model.APIResponse{
+			Code:    500,
+			Message: "校验下载配额失败",
+		})
+		return
 	}
-
-	// 检查下载次数限制
-	if share.MaxDownloads > 0 && share.DownloadCount >= share.MaxDownloads {
+	if !allowed {
 		c.JSON(http.StatusForbidden, model.APIResponse{
 			Code:    403,
 			Message: "下载次数已达上限",
@@ -929,17 +1135,19 @@ func (h *Handler) DownloadShare(c *gin.Context) {
 		return
 	}
 
-	// 对于单文件分享，fileID可以为空，使用分享的target_id
-	if fileID == "" || fileID == "0" {
-		fileID = share.TargetID
+	if h.wopanClient == nil || !h.wopanClient.IsInitialized() {
+		h.rollbackShareDownloadQuota(receipt)
+		c.JSON(http.StatusBadGateway, model.APIResponse{
+			Code:    502,
+			Message: "云盘服务未就绪",
+		})
+		return
 	}
 
-	// 检查是否是文件夹分享中的文件
-	// TODO: 对于文件夹分享，需要验证fileID是否在分享的文件夹内
-
 	// 获取下载链接
-	downloadURL, err := h.wopanClient.GetDownloadURL(fileID)
+	downloadURL, err := h.wopanClient.GetDownloadURLCtx(c.Request.Context(), fileID)
 	if err != nil {
+		h.rollbackShareDownloadQuota(receipt)
 		c.JSON(http.StatusInternalServerError, model.APIResponse{
 			Code:    500,
 			Message: "获取下载链接失败: " + err.Error(),
@@ -947,15 +1155,7 @@ func (h *Handler) DownloadShare(c *gin.Context) {
 		return
 	}
 
-	// 记录下载
-	h.shareRepo.IncrementDownloadCount(share.ID)
-	h.accessLogRepo.Create(&model.AccessLog{
-		ShareID:   share.ID,
-		Action:    "download",
-		IPAddress: c.ClientIP(),
-		UserAgent: c.GetHeader("User-Agent"),
-		Referer:   c.GetHeader("Referer"),
-	})
+	h.recordShareDownloadLog(c, share.ID, receipt)
 
 	// 302重定向到直链
 	c.Redirect(http.StatusFound, downloadURL)
@@ -1031,12 +1231,16 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		}
 	}
 
+	initialized := h.wopanClient != nil && h.wopanClient.IsInitialized()
+
 	c.JSON(http.StatusOK, model.APIResponse{
 		Code:    0,
 		Message: "success",
 		Data: gin.H{
 			"refresh_token":     maskedToken,
+			"refresh_token_set": settings.RefreshToken != "",
 			"access_token":      maskedAccessToken(settings.AccessToken),
+			"access_token_set":  settings.AccessToken != "",
 			"root_folder_id":    settings.RootFolderID,
 			"site_title":        settings.SiteTitle,
 			"site_logo":         settings.SiteLogo,
@@ -1047,7 +1251,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 			"login_level_tag":   settings.LoginLevelTag,
 			"login_system_name": settings.LoginSystemName,
 			"share_footer":      settings.ShareFooter,
-			"initialized":       h.wopanClient.IsInitialized(),
+			"initialized":       initialized,
 
 			"direct_referer_whitelist":   settings.DirectRefererWhitelist,
 			"direct_allow_empty_referer": settings.DirectAllowEmptyReferer,
@@ -1094,26 +1298,38 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		return
 	}
 
-	// Token 更新逻辑
+	// Token 更新与显式清空逻辑
 	tokenChanged := false
 	refreshTokenChanged := false
 	accessTokenChanged := false
-	if v, ok := raw["refresh_token"].(string); ok && v != "" && !containsMask(v) {
+	if clear, ok := raw["clear_refresh_token"].(bool); ok && clear {
+		settings.RefreshToken = ""
+		tokenChanged = true
+		refreshTokenChanged = true
+	} else if v, ok := raw["refresh_token"].(string); ok && v != "" && !containsMask(v) {
 		settings.RefreshToken = v
 		tokenChanged = true
 		refreshTokenChanged = true
 	}
-	if v, ok := raw["access_token"].(string); ok && v != "" && !containsMask(v) {
+	if clear, ok := raw["clear_access_token"].(bool); ok && clear {
+		settings.AccessToken = ""
+		tokenChanged = true
+		accessTokenChanged = true
+	} else if v, ok := raw["access_token"].(string); ok && v != "" && !containsMask(v) {
 		settings.AccessToken = v
 		tokenChanged = true
 		accessTokenChanged = true
 	}
-	if refreshTokenChanged && !accessTokenChanged {
+	if refreshTokenChanged && !accessTokenChanged && settings.RefreshToken != "" {
 		settings.AccessToken = ""
 	}
 
 	// 只更新请求中明确包含的字段，避免未传字段覆盖已有数据
+	rootChanged := false
 	if v, ok := raw["root_folder_id"].(string); ok {
+		if v != settings.RootFolderID {
+			rootChanged = true
+		}
 		settings.RootFolderID = v
 	}
 	if v, ok := raw["site_title"].(string); ok {
@@ -1161,8 +1377,10 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	if v, ok := raw["webdav_username"].(string); ok && v != "" {
 		settings.WebdavUsername = v
 	}
-	// 空字符串表示保持原密码，仅在传入非空且非掩码时更新
-	if v, ok := raw["webdav_password"].(string); ok && v != "" && !containsMask(v) {
+	// 支持显式清空 WebDAV 密码（回退管理员密码），或传入非空且非掩码值更新
+	if clear, ok := raw["clear_webdav_password"].(bool); ok && clear {
+		settings.WebdavPassword = ""
+	} else if v, ok := raw["webdav_password"].(string); ok && v != "" && !containsMask(v) {
 		settings.WebdavPassword = v
 	}
 	if v, ok := raw["webdav_readonly"].(bool); ok {
@@ -1178,7 +1396,14 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	}
 
 	if tokenChanged {
-		go h.reinitWopanClient(settings)
+		h.invalidateAllCaches()
+		cp := *settings
+		go h.reinitWopanClient(&cp)
+	} else if rootChanged {
+		if h.wopanClient != nil {
+			h.wopanClient.SetRootFolderID(settings.RootFolderID)
+		}
+		h.invalidateAllCaches()
 	}
 
 	c.JSON(http.StatusOK, model.APIResponse{
@@ -1187,34 +1412,41 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	})
 }
 
-// reinitWopanClient 重新初始化云盘客户端
+// reinitWopanClient 复用同一个 wopanClient 实例执行原子 Reconfigure，确保 WebDAV 与监控共享最新凭据与根目录。
 func (h *Handler) reinitWopanClient(settings *model.Settings) {
 	defer func() {
 		if r := recover(); r != nil {
-			fmt.Printf("重新初始化云盘客户端 panic: %v\n", r)
+			log.Printf("重新初始化云盘客户端 panic: %v", r)
 		}
 	}()
 
-	client := wopan.NewClient(settings.RefreshToken)
-	client.SetRootFolderID(settings.RootFolderID)
-	if settings.AccessToken != "" {
-		client.SetAccessToken(settings.AccessToken)
-	}
-	client.SetTokenUpdateCallback(func(refreshToken, accessToken string) {
-		h.settingsRepo.UpdateToken(refreshToken, accessToken)
-	})
-	if err := client.Init(); err != nil {
-		fmt.Printf("重新初始化云盘客户端失败: %v\n", err)
+	if h.wopanClient == nil {
 		return
 	}
-	h.wopanClient = client
-	if h.monitorService != nil {
-		h.monitorService.SetWopanClient(client)
+	h.wopanClient.SetTokenUpdateCallback(func(refreshToken, accessToken string) {
+		if err := h.settingsRepo.UpdateToken(refreshToken, accessToken); err != nil {
+			log.Printf("保存Token失败: %v", err)
+		}
+	})
+	if err := h.wopanClient.Reconfigure(settings.RefreshToken, settings.AccessToken, settings.RootFolderID); err != nil {
+		log.Printf("重新初始化云盘客户端失败: %v", err)
+		return
 	}
+	h.invalidateAllCaches()
 }
 
-// UpdatePassword 修改管理员密码
+// UpdatePassword 修改管理员密码（bcrypt 持久化并升级 JWT 版本号立即作废旧会话）
 func (h *Handler) UpdatePassword(c *gin.Context) {
+	clientIP := c.ClientIP()
+	if !h.loginLimiter.allow(clientIP) {
+		c.Header("Retry-After", "900")
+		c.JSON(http.StatusTooManyRequests, model.APIResponse{
+			Code:    429,
+			Message: "密码尝试过多，请稍后再试",
+		})
+		return
+	}
+
 	var req struct {
 		OldPassword string `json:"old_password" binding:"required"`
 		NewPassword string `json:"new_password" binding:"required"`
@@ -1227,17 +1459,43 @@ func (h *Handler) UpdatePassword(c *gin.Context) {
 		return
 	}
 
-	// 验证旧密码
-	if req.OldPassword != h.adminPassword {
+	// 验证旧密码（输错计入限流）
+	if !h.VerifyAdminPassword(req.OldPassword) {
+		h.loginLimiter.recordFailure(clientIP)
 		c.JSON(http.StatusUnauthorized, model.APIResponse{
 			Code:    401,
 			Message: "原密码错误",
 		})
 		return
 	}
+	h.loginLimiter.reset(clientIP)
 
-	// 更新密码（这里需要重启生效，或者实现持久化）
-	h.adminPassword = req.NewPassword
+	if len(req.NewPassword) < minAdminPasswordLength {
+		c.JSON(http.StatusBadRequest, model.APIResponse{
+			Code:    400,
+			Message: "新密码长度不能少于 12 位",
+		})
+		return
+	}
+
+	hashed, err := hashPassword(req.NewPassword)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, model.APIResponse{
+			Code:    500,
+			Message: "加密新密码失败",
+		})
+		return
+	}
+
+	newVersion, err := h.settingsRepo.UpdateAdminPassword(hashed)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, model.APIResponse{
+			Code:    500,
+			Message: "保存新密码失败",
+		})
+		return
+	}
+	middleware.SetTokenVersion(newVersion)
 
 	c.JSON(http.StatusOK, model.APIResponse{
 		Code:    0,
@@ -1279,8 +1537,8 @@ func (h *Handler) TestToken(c *gin.Context) {
 		return
 	}
 
-	// 使用实际的 API 调用来验证 Token（带重试机制）
-	if err := h.validateTokenWithRetry(client); err != nil {
+	// 使用统一的 API 重试校验逻辑验证 Token
+	if err := wopan.ValidateTokenWithRetry(c.Request.Context(), client); err != nil {
 		c.JSON(http.StatusBadRequest, model.APIResponse{
 			Code:    400,
 			Message: "Token验证失败: " + err.Error(),
@@ -1294,58 +1552,9 @@ func (h *Handler) TestToken(c *gin.Context) {
 	})
 }
 
-// validateTokenWithRetry 验证 Token 有效性（带重试机制）
-func (h *Handler) validateTokenWithRetry(client *wopan.Client) error {
-	maxRetries := 2
-	retryDelay := 2 * time.Second
-
-	for i := 0; i <= maxRetries; i++ {
-		if i > 0 {
-			log.Printf("[TestToken] 重试 %d/%d\n", i, maxRetries)
-			time.Sleep(retryDelay)
-		}
-
-		// 使用轻量级的文件列表查询来验证 Token
-		_, err := client.ListFiles("0", 1, 1)
-
-		if err == nil {
-			// 验证成功
-			return nil
-		}
-
-		// 判断是否为真正的 Token 失效错误
-		if isTokenInvalidError(err) {
-			// 确认是 Token 失效，不再重试
-			return err
-		}
-
-		// 其他错误（如网络问题、临时限流等），继续重试
-		log.Printf("[TestToken] 遇到临时错误: %v\n", err)
-	}
-
-	// 重试后仍然失败，返回最后一次错误
-	_, lastErr := client.ListFiles("0", 1, 1)
-	return lastErr
-}
-
-// isTokenInvalidError 判断是否为 Token 失效错误
-func isTokenInvalidError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	// 只有明确的 Token 失效错误码才判定为失效
-	return strings.Contains(msg, "rsp_code: 8005") ||
-		strings.Contains(msg, "rsp_code: 1001") ||
-		strings.Contains(msg, "登录失败") ||
-		strings.Contains(msg, "无效的令牌") ||
-		strings.Contains(msg, "token已过期") ||
-		strings.Contains(msg, "token invalid")
-}
-
 // containsMask 检查字符串是否包含掩码
 func containsMask(s string) bool {
-	return len(s) > 0 && (s[0] == '*' || (len(s) > 4 && s[4:8] == "****"))
+	return strings.Contains(s, "****")
 }
 
 // hashPassword bcrypt加密密码
@@ -1388,24 +1597,44 @@ func (h *Handler) BatchCreateShare(c *gin.Context) {
 		return
 	}
 
+	// 先校验全部输入参数，避免半成功创建
+	parsedExpire := make([]*time.Time, len(req.Items))
+	for i, item := range req.Items {
+		if code := strings.TrimSpace(item.ShareCode); code != "" && !isValidShareCode(code) {
+			c.JSON(http.StatusBadRequest, model.APIResponse{
+				Code:    400,
+				Message: "分享码格式无效，仅允许 3-64 位字母、数字、下划线或连字符",
+			})
+			return
+		}
+		exp, err := parseOptionalExpireAt(item.ExpireAt)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, model.APIResponse{
+				Code:    400,
+				Message: "过期时间格式无效，请使用 RFC3339 格式",
+			})
+			return
+		}
+		parsedExpire[i] = exp
+	}
+
 	results := make([]*model.Share, 0, len(req.Items))
-	for _, item := range req.Items {
-		shareCode := item.ShareCode
+	for i, item := range req.Items {
+		shareCode := strings.TrimSpace(item.ShareCode)
 		if shareCode == "" {
-			shareCode = generateShareCode()
+			var err error
+			shareCode, err = generateShareCode()
+			if err != nil {
+				continue
+			}
 		}
 
 		// 检查分享码
-		exists, _ := h.shareRepo.CodeExists(shareCode)
-		if exists {
-			shareCode = generateShareCode() // 重新生成
-		}
-
-		var expireAt *time.Time
-		if item.ExpireAt != "" {
-			t, err := time.Parse(time.RFC3339, item.ExpireAt)
-			if err == nil {
-				expireAt = &t
+		exists, err := h.shareRepo.CodeExists(shareCode)
+		if err == nil && exists {
+			shareCode, err = generateShareCode() // 重新生成
+			if err != nil {
+				continue
 			}
 		}
 
@@ -1416,7 +1645,7 @@ func (h *Handler) BatchCreateShare(c *gin.Context) {
 			TargetPath:   item.TargetPath,
 			TargetName:   item.TargetName,
 			Password:     item.Password,
-			ExpireAt:     expireAt,
+			ExpireAt:     parsedExpire[i],
 			Description:  item.Description,
 			IsActive:     true,
 			MaxDownloads: item.MaxDownloads,
@@ -1446,39 +1675,9 @@ func (h *Handler) GetShareFiles(c *gin.Context) {
 	code := c.Param("code")
 	dirID := c.Query("dir_id") // 子目录ID
 
-	share, err := h.shareRepo.GetByCode(code)
-	if err != nil || !share.IsActive {
-		c.JSON(http.StatusNotFound, model.APIResponse{
-			Code:    404,
-			Message: "分享不存在或已失效",
-		})
+	share, ok := h.authorizeShare(c, code)
+	if !ok {
 		return
-	}
-
-	// 检查过期
-	if share.ExpireAt != nil && share.ExpireAt.Before(time.Now()) {
-		c.JSON(http.StatusGone, model.APIResponse{
-			Code:    410,
-			Message: "分享已过期",
-		})
-		return
-	}
-
-	// 验证密码
-	if share.Password != "" {
-		pwd := c.Query("pwd")
-		if pwd != share.Password {
-			if !h.checkSharePasswordAttempt(c) {
-				return
-			}
-			h.recordSharePasswordFailure(c)
-			c.JSON(http.StatusUnauthorized, model.APIResponse{
-				Code:    401,
-				Message: "需要密码验证",
-			})
-			return
-		}
-		h.resetSharePasswordFailures(c)
 	}
 
 	// 只有文件夹分享才能获取子文件列表
@@ -1495,8 +1694,27 @@ func (h *Handler) GetShareFiles(c *gin.Context) {
 		dirID = share.TargetID
 	}
 
-	// 获取文件列表
-	files, err := h.listAllShareFiles(dirID)
+	// 严格校验子目录必须在分享根目录的子树范围内，禁止越权遍历整盘
+	if dirID != share.TargetID {
+		allowed, err := h.verifyShareDirInScope(c.Request.Context(), share, dirID)
+		if err != nil {
+			c.JSON(http.StatusBadGateway, model.APIResponse{
+				Code:    502,
+				Message: "校验分享目录权限失败",
+			})
+			return
+		}
+		if !allowed {
+			c.JSON(http.StatusForbidden, model.APIResponse{
+				Code:    403,
+				Message: "无权访问分享目录之外的目录",
+			})
+			return
+		}
+	}
+
+	// 获取文件列表并注册子项进入授权范围缓存
+	files, err := h.listAllShareFilesCtx(c.Request.Context(), dirID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, model.APIResponse{
 			Code:    500,
@@ -1504,6 +1722,7 @@ func (h *Handler) GetShareFiles(c *gin.Context) {
 		})
 		return
 	}
+	h.shareScope.registerChildren(share.TargetID, files)
 
 	// 计算剩余下载次数
 	var remainingDownloads int64 = -1 // -1 表示不限制
@@ -1536,7 +1755,14 @@ func (h *Handler) GetShareFiles(c *gin.Context) {
 
 // GetShareQRCode 获取分享二维码
 func (h *Handler) GetShareQRCode(c *gin.Context) {
-	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		c.JSON(http.StatusBadRequest, model.APIResponse{
+			Code:    400,
+			Message: "无效的分享ID",
+		})
+		return
+	}
 
 	share, err := h.shareRepo.GetByID(id)
 	if err != nil {
@@ -1547,19 +1773,12 @@ func (h *Handler) GetShareQRCode(c *gin.Context) {
 		return
 	}
 
-	// 获取站点URL
-	settings, _ := h.settingsRepo.Get()
-	siteURL := settings.SiteLogo // 先用 SiteLogo 占位，实际应该用 SiteURL
-	if siteURL == "" {
-		siteURL = c.Request.Host
-		scheme := "http"
-		if c.Request.TLS != nil {
-			scheme = "https"
-		}
-		siteURL = fmt.Sprintf("%s://%s", scheme, siteURL)
+	baseURL := h.externalBaseURL(c)
+	prefix := "/s/"
+	if share.IsDirect && share.TargetType == "file" {
+		prefix = "/f/"
 	}
-
-	shareURL := fmt.Sprintf("%s/s/%s", siteURL, share.ShareCode)
+	shareURL := fmt.Sprintf("%s%s%s", baseURL, prefix, url.PathEscape(share.ShareCode))
 
 	// 生成二维码
 	qrCode, err := qr.Encode(shareURL, qr.M, qr.Auto)
@@ -1606,53 +1825,48 @@ func (h *Handler) GetShareQRCode(c *gin.Context) {
 
 // ===================== 预览支持 =====================
 
-// PreviewShare 预览分享文件（302重定向）
+// PreviewShare 预览分享文件（302重定向，执行统一鉴权、目录边界与配额控制）
 func (h *Handler) PreviewShare(c *gin.Context) {
 	code := c.Param("code")
-	fileID := shareFileID(c)
+	share, ok := h.authorizeShare(c, code)
+	if !ok {
+		return
+	}
 
-	share, err := h.shareRepo.GetByCode(code)
-	if err != nil || !share.IsActive {
-		c.JSON(http.StatusNotFound, model.APIResponse{
-			Code:    404,
-			Message: "分享不存在或已失效",
+	fileID, ok := h.resolveShareFileID(c, share, shareFileID(c))
+	if !ok {
+		return
+	}
+
+	receipt, allowed, err := h.consumeShareDownloadQuota(c, share, fileID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, model.APIResponse{
+			Code:    500,
+			Message: "校验下载配额失败",
+		})
+		return
+	}
+	if !allowed {
+		c.JSON(http.StatusForbidden, model.APIResponse{
+			Code:    403,
+			Message: "下载次数已达上限",
 		})
 		return
 	}
 
-	// 检查过期
-	if share.ExpireAt != nil && share.ExpireAt.Before(time.Now()) {
-		c.JSON(http.StatusGone, model.APIResponse{
-			Code:    410,
-			Message: "分享已过期",
+	if h.wopanClient == nil || !h.wopanClient.IsInitialized() {
+		h.rollbackShareDownloadQuota(receipt)
+		c.JSON(http.StatusBadGateway, model.APIResponse{
+			Code:    502,
+			Message: "云盘服务未就绪",
 		})
 		return
-	}
-
-	// 验证密码
-	if share.Password != "" {
-		pwd := c.Query("pwd")
-		if pwd != share.Password {
-			if !h.checkSharePasswordAttempt(c) {
-				return
-			}
-			h.recordSharePasswordFailure(c)
-			c.JSON(http.StatusUnauthorized, model.APIResponse{
-				Code:    401,
-				Message: "需要密码验证",
-			})
-			return
-		}
-		h.resetSharePasswordFailures(c)
-	}
-
-	if fileID == "" || fileID == "0" {
-		fileID = share.TargetID
 	}
 
 	// 获取下载链接（预览也是相同链接）
-	downloadURL, err := h.wopanClient.GetDownloadURL(fileID)
+	downloadURL, err := h.wopanClient.GetDownloadURLCtx(c.Request.Context(), fileID)
 	if err != nil {
+		h.rollbackShareDownloadQuota(receipt)
 		c.JSON(http.StatusInternalServerError, model.APIResponse{
 			Code:    500,
 			Message: "获取预览链接失败: " + err.Error(),
@@ -1660,26 +1874,54 @@ func (h *Handler) PreviewShare(c *gin.Context) {
 		return
 	}
 
+	h.recordShareDownloadLog(c, share.ID, receipt)
+
 	// 302重定向
 	c.Redirect(http.StatusFound, downloadURL)
 }
 
-// GetFilePreviewInfo 获取文件预览信息
+// GetFilePreviewInfo 获取文件预览信息（必须通过分享鉴权与边界校验，防止未授权泄露 TargetID）
 func (h *Handler) GetFilePreviewInfo(c *gin.Context) {
 	code := c.Param("code")
-	fileID := c.Query("file_id")
-
-	share, err := h.shareRepo.GetByCode(code)
-	if err != nil || !share.IsActive {
-		c.JSON(http.StatusNotFound, model.APIResponse{
-			Code:    404,
-			Message: "分享不存在",
-		})
+	share, ok := h.authorizeShare(c, code)
+	if !ok {
 		return
 	}
 
+	fileID := c.Query("file_id")
 	if fileID == "" {
+		fileID = shareFileID(c)
+	}
+
+	if share.TargetType == "file" {
+		if fileID != "" && fileID != "0" && fileID != share.TargetID {
+			c.JSON(http.StatusForbidden, model.APIResponse{
+				Code:    403,
+				Message: "无权访问该文件",
+			})
+			return
+		}
 		fileID = share.TargetID
+	} else {
+		if fileID == "" || fileID == "0" {
+			fileID = share.TargetID
+		} else if fileID != share.TargetID {
+			allowed, err := h.verifyShareFileInScope(c.Request.Context(), share, fileID)
+			if err != nil {
+				c.JSON(http.StatusBadGateway, model.APIResponse{
+					Code:    502,
+					Message: "校验分享文件权限失败",
+				})
+				return
+			}
+			if !allowed {
+				c.JSON(http.StatusForbidden, model.APIResponse{
+					Code:    403,
+					Message: "无权访问分享目录之外的文件",
+				})
+				return
+			}
+		}
 	}
 
 	// 根据文件扩展名判断预览类型
@@ -1830,6 +2072,7 @@ func (h *Handler) TestNotify(c *gin.Context) {
 func (h *Handler) GetNotificationLogs(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
+	page, pageSize = clampPagination(page, pageSize, 20)
 
 	if h.notificationLogRepo == nil {
 		c.JSON(http.StatusServiceUnavailable, model.APIResponse{
@@ -1863,21 +2106,22 @@ func (h *Handler) GetNotificationLogs(c *gin.Context) {
 // UpdateMonitorSettings 更新监控设置
 func (h *Handler) UpdateMonitorSettings(c *gin.Context) {
 	var req struct {
-		MonitorEnabled   *bool  `json:"monitor_enabled"`
-		MonitorInterval  *int   `json:"monitor_interval"`
-		NotifyEnabled    *bool  `json:"notify_enabled"`
-		DefaultChannel   string `json:"default_notify_channel"`
-		BarkURL          string `json:"bark_url"`
-		ServerchanKey    string `json:"serverchan_key"`
-		TelegramBotToken string `json:"telegram_bot_token"`
-		TelegramChatID   string `json:"telegram_chat_id"`
-		PushplusToken    string `json:"pushplus_token"`
-		DingtalkWebhook  string `json:"dingtalk_webhook"`
-		WecomWebhook     string `json:"wecom_webhook"`
-		WecomAppConfig   string `json:"wecom_app_config"`
-		FeishuWebhook    string `json:"feishu_webhook"`
-		WebhookURL       string `json:"webhook_url"`
-		PushdeerKey      string `json:"pushdeer_key"`
+		MonitorEnabled   *bool    `json:"monitor_enabled"`
+		MonitorInterval  *int     `json:"monitor_interval"`
+		NotifyEnabled    *bool    `json:"notify_enabled"`
+		DefaultChannel   string   `json:"default_notify_channel"`
+		BarkURL          string   `json:"bark_url"`
+		ServerchanKey    string   `json:"serverchan_key"`
+		TelegramBotToken string   `json:"telegram_bot_token"`
+		TelegramChatID   string   `json:"telegram_chat_id"`
+		PushplusToken    string   `json:"pushplus_token"`
+		DingtalkWebhook  string   `json:"dingtalk_webhook"`
+		WecomWebhook     string   `json:"wecom_webhook"`
+		WecomAppConfig   string   `json:"wecom_app_config"`
+		FeishuWebhook    string   `json:"feishu_webhook"`
+		WebhookURL       string   `json:"webhook_url"`
+		PushdeerKey      string   `json:"pushdeer_key"`
+		ClearChannels    []string `json:"clear_channels"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, model.APIResponse{
@@ -1911,39 +2155,68 @@ func (h *Handler) UpdateMonitorSettings(c *gin.Context) {
 	if req.DefaultChannel != "" {
 		settings.DefaultNotifyChannel = req.DefaultChannel
 	}
-	// 通知渠道配置（只有传入非空值时才更新，空字符串表示保持原值）
-	if req.BarkURL != "" {
+
+	// 通知渠道配置（严格过滤空值与掩码值，避免回填脱敏字符串破坏原配置）
+	if req.BarkURL != "" && !containsMask(req.BarkURL) {
 		settings.BarkURL = req.BarkURL
 	}
-	if req.ServerchanKey != "" {
+	if req.ServerchanKey != "" && !containsMask(req.ServerchanKey) {
 		settings.ServerchanKey = req.ServerchanKey
 	}
-	if req.TelegramBotToken != "" {
+	if req.TelegramBotToken != "" && !containsMask(req.TelegramBotToken) {
 		settings.TelegramBotToken = req.TelegramBotToken
 	}
-	if req.TelegramChatID != "" {
+	if req.TelegramChatID != "" && !containsMask(req.TelegramChatID) {
 		settings.TelegramChatID = req.TelegramChatID
 	}
-	if req.PushplusToken != "" {
+	if req.PushplusToken != "" && !containsMask(req.PushplusToken) {
 		settings.PushplusToken = req.PushplusToken
 	}
-	if req.DingtalkWebhook != "" {
+	if req.DingtalkWebhook != "" && !containsMask(req.DingtalkWebhook) {
 		settings.DingtalkWebhook = req.DingtalkWebhook
 	}
-	if req.WecomWebhook != "" {
+	if req.WecomWebhook != "" && !containsMask(req.WecomWebhook) {
 		settings.WecomWebhook = req.WecomWebhook
 	}
-	if req.WecomAppConfig != "" {
+	if req.WecomAppConfig != "" && !containsMask(req.WecomAppConfig) {
 		settings.WecomAppConfig = req.WecomAppConfig
 	}
-	if req.FeishuWebhook != "" {
+	if req.FeishuWebhook != "" && !containsMask(req.FeishuWebhook) {
 		settings.FeishuWebhook = req.FeishuWebhook
 	}
-	if req.WebhookURL != "" {
+	if req.WebhookURL != "" && !containsMask(req.WebhookURL) {
 		settings.WebhookURL = req.WebhookURL
 	}
-	if req.PushdeerKey != "" {
+	if req.PushdeerKey != "" && !containsMask(req.PushdeerKey) {
 		settings.PushdeerKey = req.PushdeerKey
+	}
+
+	// 显式清空渠道优先生效（即使前端同时提交了旧值或未脱敏字段如 telegram_chat_id）
+	for _, ch := range req.ClearChannels {
+		switch strings.ToLower(strings.TrimSpace(ch)) {
+		case "bark_url":
+			settings.BarkURL = ""
+		case "serverchan_key":
+			settings.ServerchanKey = ""
+		case "telegram_bot_token":
+			settings.TelegramBotToken = ""
+		case "telegram_chat_id":
+			settings.TelegramChatID = ""
+		case "pushplus_token":
+			settings.PushplusToken = ""
+		case "dingtalk_webhook":
+			settings.DingtalkWebhook = ""
+		case "wecom_webhook":
+			settings.WecomWebhook = ""
+		case "wecom_app_config":
+			settings.WecomAppConfig = ""
+		case "feishu_webhook":
+			settings.FeishuWebhook = ""
+		case "webhook_url":
+			settings.WebhookURL = ""
+		case "pushdeer_key":
+			settings.PushdeerKey = ""
+		}
 	}
 
 	if err := h.settingsRepo.Update(settings); err != nil {
@@ -1956,7 +2229,7 @@ func (h *Handler) UpdateMonitorSettings(c *gin.Context) {
 
 	// 重新加载监控服务配置
 	if h.monitorService != nil {
-		h.monitorService.Reload()
+		_ = h.monitorService.Reload()
 	}
 
 	c.JSON(http.StatusOK, model.APIResponse{

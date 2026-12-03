@@ -2,35 +2,163 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"woopen/internal/model"
 	"woopen/internal/repository"
 )
 
+var (
+	reTelegramBotToken   = regexp.MustCompile(`^\d+:[A-Za-z0-9_-]+$`)
+	reServerchanV3Key    = regexp.MustCompile(`^sctp(\d+)t[A-Za-z0-9_-]*$`)
+	reServerchanPlainKey = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+	reTelegramURLSecret  = regexp.MustCompile(`(https?://api\.telegram\.org/bot)[^/\s"']+`)
+	reQuerySecret        = regexp.MustCompile(`(?i)([?&](?:access_token|token|key|secret|corpsecret|sign|pushkey)=)[^&\s"']+`)
+	reServerchanSecret   = regexp.MustCompile(`(https?://(?:sctapi\.ftqq\.com|\d+\.push\.ft07\.com/send)/)[^.\s/"']+(\.send)`)
+	reBarkSecret         = regexp.MustCompile(`(https?://api\.day\.app/)[^/\s"']+`)
+	reURLBasicAuthSecret = regexp.MustCompile(`(https?://)[^/@\s"']+@`)
+
+	blockedWebhookCIDRs []*net.IPNet
+)
+
+func init() {
+	for _, cidr := range []string{
+		"127.0.0.0/8",
+		"100.64.0.0/10",
+		"169.254.0.0/16",
+		"0.0.0.0/8",
+		"::1/128",
+		"fe80::/10",
+		"::/128",
+	} {
+		if _, ipNet, err := net.ParseCIDR(cidr); err == nil {
+			blockedWebhookCIDRs = append(blockedWebhookCIDRs, ipNet)
+		}
+	}
+}
+
+func isBlockedWebhookIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	for _, ipNet := range blockedWebhookCIDRs {
+		if ipNet.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func allowInternalWebhook() bool {
+	v := strings.TrimSpace(os.Getenv("WOOPEN_ALLOW_INTERNAL_WEBHOOK"))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+func safeWebhookDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	if allowInternalWebhook() {
+		return dialer.DialContext(ctx, network, addr)
+	}
+
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("无效的目标地址: %w", err)
+	}
+
+	if ip := net.ParseIP(host); ip != nil {
+		if isBlockedWebhookIP(ip) {
+			return nil, fmt.Errorf("禁止访问受限地址: %s", ip.String())
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+	}
+
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("无法解析目标主机: %s", host)
+	}
+
+	for _, ipAddr := range ips {
+		if isBlockedWebhookIP(ipAddr.IP) {
+			return nil, fmt.Errorf("目标主机解析到受限地址: %s", ipAddr.IP.String())
+		}
+	}
+
+	var lastErr error
+	for _, ipAddr := range ips {
+		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	return nil, lastErr
+}
+
 // Notifier 多渠道通知服务
 type Notifier struct {
 	notificationRepo *repository.NotificationLogRepository
 	httpClient       *http.Client
+	wg               sync.WaitGroup
 }
 
 // NewNotifier 创建通知服务
 func NewNotifier(notificationRepo *repository.NotificationLogRepository) *Notifier {
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           safeWebhookDialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+	}
 	return &Notifier{
 		notificationRepo: notificationRepo,
 		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
+			Timeout:   10 * time.Second,
+			Transport: transport,
 		},
 	}
+}
+
+// Wait 等待所有异步发送中的通知协程完成（供优雅停机调用）。
+func (n *Notifier) Wait() {
+	n.wg.Wait()
+}
+
+func (n *Notifier) dispatchAsync(fn func()) {
+	n.wg.Add(1)
+	go func() {
+		defer n.wg.Done()
+		fn()
+	}()
 }
 
 // NotifyConfig 通知配置
@@ -57,52 +185,52 @@ func (n *Notifier) SendAll(config NotifyConfig, title, message string) {
 
 	// Bark
 	if config.BarkURL != "" {
-		go n.sendBark(config.BarkURL, title, message)
+		n.dispatchAsync(func() { _ = n.sendBark(config.BarkURL, title, message) })
 	}
 
 	// Server 酱
 	if config.ServerchanKey != "" {
-		go n.sendServerchan(config.ServerchanKey, title, message)
+		n.dispatchAsync(func() { _ = n.sendServerchan(config.ServerchanKey, title, message) })
 	}
 
 	// Telegram
 	if config.TelegramBotToken != "" && config.TelegramChatID != "" {
-		go n.sendTelegram(config.TelegramBotToken, config.TelegramChatID, title, message)
+		n.dispatchAsync(func() { _ = n.sendTelegram(config.TelegramBotToken, config.TelegramChatID, title, message) })
 	}
 
 	// PushPlus
 	if config.PushplusToken != "" {
-		go n.sendPushplus(config.PushplusToken, title, message)
+		n.dispatchAsync(func() { _ = n.sendPushplus(config.PushplusToken, title, message) })
 	}
 
 	// 钉钉
 	if config.DingtalkWebhook != "" {
-		go n.sendDingtalk(config.DingtalkWebhook, title, message)
+		n.dispatchAsync(func() { _ = n.sendDingtalk(config.DingtalkWebhook, title, message) })
 	}
 
 	// 企业微信群机器人
 	if config.WecomWebhook != "" {
-		go n.sendWecom(config.WecomWebhook, title, message)
+		n.dispatchAsync(func() { _ = n.sendWecom(config.WecomWebhook, title, message) })
 	}
 
 	// 企业微信应用消息
 	if config.WecomAppConfig != "" {
-		go n.sendWecomApp(config.WecomAppConfig, title, message)
+		n.dispatchAsync(func() { _ = n.sendWecomApp(config.WecomAppConfig, title, message) })
 	}
 
 	// 飞书机器人
 	if config.FeishuWebhook != "" {
-		go n.sendFeishu(config.FeishuWebhook, title, message)
+		n.dispatchAsync(func() { _ = n.sendFeishu(config.FeishuWebhook, title, message) })
 	}
 
 	// 通用 Webhook
 	if config.WebhookURL != "" {
-		go n.sendWebhook(config.WebhookURL, title, message)
+		n.dispatchAsync(func() { _ = n.sendWebhook(config.WebhookURL, title, message) })
 	}
 
 	// PushDeer
 	if config.PushdeerKey != "" {
-		go n.sendPushdeer(config.PushdeerKey, title, message)
+		n.dispatchAsync(func() { _ = n.sendPushdeer(config.PushdeerKey, title, message) })
 	}
 }
 
@@ -115,7 +243,7 @@ func (n *Notifier) TestAll(config NotifyConfig) (results map[string]string) {
 	// Bark
 	if config.BarkURL != "" {
 		if err := n.sendBark(config.BarkURL, title, message); err != nil {
-			results["bark"] = "失败: " + err.Error()
+			results["bark"] = "失败: " + sanitizeNotificationError(err.Error())
 		} else {
 			results["bark"] = "成功"
 		}
@@ -124,7 +252,7 @@ func (n *Notifier) TestAll(config NotifyConfig) (results map[string]string) {
 	// Server 酱
 	if config.ServerchanKey != "" {
 		if err := n.sendServerchan(config.ServerchanKey, title, message); err != nil {
-			results["serverchan"] = "失败: " + err.Error()
+			results["serverchan"] = "失败: " + sanitizeNotificationError(err.Error())
 		} else {
 			results["serverchan"] = "成功"
 		}
@@ -133,7 +261,7 @@ func (n *Notifier) TestAll(config NotifyConfig) (results map[string]string) {
 	// Telegram
 	if config.TelegramBotToken != "" && config.TelegramChatID != "" {
 		if err := n.sendTelegram(config.TelegramBotToken, config.TelegramChatID, title, message); err != nil {
-			results["telegram"] = "失败: " + err.Error()
+			results["telegram"] = "失败: " + sanitizeNotificationError(err.Error())
 		} else {
 			results["telegram"] = "成功"
 		}
@@ -142,7 +270,7 @@ func (n *Notifier) TestAll(config NotifyConfig) (results map[string]string) {
 	// PushPlus
 	if config.PushplusToken != "" {
 		if err := n.sendPushplus(config.PushplusToken, title, message); err != nil {
-			results["pushplus"] = "失败: " + err.Error()
+			results["pushplus"] = "失败: " + sanitizeNotificationError(err.Error())
 		} else {
 			results["pushplus"] = "成功"
 		}
@@ -151,7 +279,7 @@ func (n *Notifier) TestAll(config NotifyConfig) (results map[string]string) {
 	// 钉钉
 	if config.DingtalkWebhook != "" {
 		if err := n.sendDingtalk(config.DingtalkWebhook, title, message); err != nil {
-			results["dingtalk"] = "失败: " + err.Error()
+			results["dingtalk"] = "失败: " + sanitizeNotificationError(err.Error())
 		} else {
 			results["dingtalk"] = "成功"
 		}
@@ -160,7 +288,7 @@ func (n *Notifier) TestAll(config NotifyConfig) (results map[string]string) {
 	// 企业微信群机器人
 	if config.WecomWebhook != "" {
 		if err := n.sendWecom(config.WecomWebhook, title, message); err != nil {
-			results["wecom"] = "失败: " + err.Error()
+			results["wecom"] = "失败: " + sanitizeNotificationError(err.Error())
 		} else {
 			results["wecom"] = "成功"
 		}
@@ -169,7 +297,7 @@ func (n *Notifier) TestAll(config NotifyConfig) (results map[string]string) {
 	// 企业微信应用消息
 	if config.WecomAppConfig != "" {
 		if err := n.sendWecomApp(config.WecomAppConfig, title, message); err != nil {
-			results["wecom_app"] = "失败: " + err.Error()
+			results["wecom_app"] = "失败: " + sanitizeNotificationError(err.Error())
 		} else {
 			results["wecom_app"] = "成功"
 		}
@@ -178,7 +306,7 @@ func (n *Notifier) TestAll(config NotifyConfig) (results map[string]string) {
 	// 飞书机器人
 	if config.FeishuWebhook != "" {
 		if err := n.sendFeishu(config.FeishuWebhook, title, message); err != nil {
-			results["feishu"] = "失败: " + err.Error()
+			results["feishu"] = "失败: " + sanitizeNotificationError(err.Error())
 		} else {
 			results["feishu"] = "成功"
 		}
@@ -187,7 +315,7 @@ func (n *Notifier) TestAll(config NotifyConfig) (results map[string]string) {
 	// 通用 Webhook
 	if config.WebhookURL != "" {
 		if err := n.sendWebhook(config.WebhookURL, title, message); err != nil {
-			results["webhook"] = "失败: " + err.Error()
+			results["webhook"] = "失败: " + sanitizeNotificationError(err.Error())
 		} else {
 			results["webhook"] = "成功"
 		}
@@ -196,7 +324,7 @@ func (n *Notifier) TestAll(config NotifyConfig) (results map[string]string) {
 	// PushDeer
 	if config.PushdeerKey != "" {
 		if err := n.sendPushdeer(config.PushdeerKey, title, message); err != nil {
-			results["pushdeer"] = "失败: " + err.Error()
+			results["pushdeer"] = "失败: " + sanitizeNotificationError(err.Error())
 		} else {
 			results["pushdeer"] = "成功"
 		}
@@ -253,14 +381,24 @@ func (n *Notifier) sendBark(barkURL, title, message string) error {
 
 // sendServerchan Server 酱推送 (微信)
 func (n *Notifier) sendServerchan(sendKey, title, message string) error {
-	apiURL := fmt.Sprintf("https://sctapi.ftqq.com/%s.send", sendKey)
-	// Server 酱³ 的 SendKey 以 sctp 开头，走独立域名 https://{num}.push.ft07.com
+	sendKey = strings.TrimSpace(sendKey)
+	var apiURL string
+	// Server 酱³ 的 SendKey 严格匹配 ^sctp(\d+)t...，防止恶意 key 注入任意主机或路径
 	if strings.HasPrefix(sendKey, "sctp") {
-		num := sendKey[4:]
-		if i := strings.IndexFunc(num, func(r rune) bool { return r < '0' || r > '9' }); i > 0 {
-			num = num[:i]
+		matches := reServerchanV3Key.FindStringSubmatch(sendKey)
+		if len(matches) != 2 {
+			errMsg := "Server 酱³ SendKey 格式无效"
+			n.logNotification("serverchan", title, "failed", errMsg)
+			return errors.New(errMsg)
 		}
-		apiURL = fmt.Sprintf("https://%s.push.ft07.com/send/%s.send", num, sendKey)
+		apiURL = fmt.Sprintf("https://%s.push.ft07.com/send/%s.send", matches[1], sendKey)
+	} else {
+		if !reServerchanPlainKey.MatchString(sendKey) {
+			errMsg := "Server 酱 SendKey 格式无效"
+			n.logNotification("serverchan", title, "failed", errMsg)
+			return errors.New(errMsg)
+		}
+		apiURL = fmt.Sprintf("https://sctapi.ftqq.com/%s.send", sendKey)
 	}
 	data := url.Values{}
 	data.Set("title", title)
@@ -294,15 +432,21 @@ func (n *Notifier) sendServerchan(sendKey, title, message string) error {
 	return nil
 }
 
-// sendTelegram Telegram 推送
+// sendTelegram Telegram 推送（纯文本发送，避免 rsp_code 等含下划线文本触发 Markdown 400 错误）
 func (n *Notifier) sendTelegram(botToken, chatID, title, message string) error {
+	botToken = strings.TrimSpace(botToken)
+	if !reTelegramBotToken.MatchString(botToken) {
+		errMsg := "Telegram Bot Token 格式无效"
+		n.logNotification("telegram", title, "failed", errMsg)
+		return errors.New(errMsg)
+	}
+
 	apiURL := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", botToken)
-	text := fmt.Sprintf("*%s*\n\n%s", title, message)
+	text := fmt.Sprintf("%s\n\n%s", title, message)
 
 	payload := map[string]interface{}{
-		"chat_id":    chatID,
-		"text":       text,
-		"parse_mode": "Markdown",
+		"chat_id": chatID,
+		"text":    text,
 	}
 	jsonBody, _ := json.Marshal(payload)
 
@@ -550,7 +694,19 @@ func (n *Notifier) sendPushdeer(key, title, message string) error {
 	return nil
 }
 
-// logNotification 记录通知日志
+func sanitizeNotificationError(errMsg string) string {
+	if errMsg == "" {
+		return ""
+	}
+	s := reTelegramURLSecret.ReplaceAllString(errMsg, "${1}***REDACTED***")
+	s = reServerchanSecret.ReplaceAllString(s, "${1}***REDACTED***${2}")
+	s = reBarkSecret.ReplaceAllString(s, "${1}***REDACTED***")
+	s = reQuerySecret.ReplaceAllString(s, "${1}***REDACTED***")
+	s = reURLBasicAuthSecret.ReplaceAllString(s, "${1}***REDACTED***@")
+	return s
+}
+
+// logNotification 记录通知日志（对错误中的敏感 URL/Token 做脱敏处理）
 func (n *Notifier) logNotification(channel, message, status, errMsg string) {
 	if n.notificationRepo == nil {
 		return
@@ -559,9 +715,9 @@ func (n *Notifier) logNotification(channel, message, status, errMsg string) {
 		EventType: channel,
 		Message:   message,
 		Status:    status,
-		ErrorMsg:  errMsg,
+		ErrorMsg:  sanitizeNotificationError(errMsg),
 	}
-	n.notificationRepo.Create(log)
+	_ = n.notificationRepo.Create(log)
 }
 
 // NotifyTokenInvalid 通知 Token 失效

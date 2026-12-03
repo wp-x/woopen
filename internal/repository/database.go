@@ -23,13 +23,16 @@ func NewDatabase(dbPath string) (*Database, error) {
 		return nil, fmt.Errorf("创建数据目录失败: %w", err)
 	}
 
-	db, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL&_busy_timeout=5000")
+	db, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL&_txlock=immediate")
 	if err != nil {
 		return nil, fmt.Errorf("打开数据库失败: %w", err)
 	}
+	// 单连接串行化写入，消除 SQLite 多连接写锁争用
+	db.SetMaxOpenConns(1)
 
 	database := &Database{db: db}
 	if err := database.migrate(); err != nil {
+		_ = db.Close()
 		return nil, fmt.Errorf("数据库迁移失败: %w", err)
 	}
 
@@ -152,6 +155,10 @@ func (d *Database) migrate() error {
 
 		// 登录页用户名（可自定义，避免写死）
 		`ALTER TABLE settings ADD COLUMN login_username TEXT DEFAULT 'Administrator'`,
+
+		// 管理员密码持久化与 JWT 会话版本控制
+		`ALTER TABLE settings ADD COLUMN admin_password_hash TEXT DEFAULT ''`,
+		`ALTER TABLE settings ADD COLUMN token_version INTEGER DEFAULT 1`,
 	}
 
 	for _, migration := range migrations {

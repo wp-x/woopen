@@ -2,13 +2,20 @@ package repository
 
 import (
 	"database/sql"
+	"sync"
 	"time"
 	"woopen/internal/model"
 )
 
+const settingsCacheTTL = 5 * time.Second
+
 // SettingsRepository 设置仓库
 type SettingsRepository struct {
-	db *sql.DB
+	db       *sql.DB
+	cacheMu  sync.RWMutex
+	cached   *model.Settings
+	cachedAt time.Time
+	gen      uint64
 }
 
 // NewSettingsRepository 创建设置仓库
@@ -16,8 +23,25 @@ func NewSettingsRepository(db *sql.DB) *SettingsRepository {
 	return &SettingsRepository{db: db}
 }
 
-// Get 获取设置
+func (r *SettingsRepository) invalidateCache() {
+	r.cacheMu.Lock()
+	r.gen++
+	r.cached = nil
+	r.cachedAt = time.Time{}
+	r.cacheMu.Unlock()
+}
+
+// Get 获取设置（带 5 秒进程内缓存，返回独立副本防止调用方篡改缓存）
 func (r *SettingsRepository) Get() (*model.Settings, error) {
+	r.cacheMu.RLock()
+	if r.cached != nil && time.Since(r.cachedAt) < settingsCacheTTL {
+		cp := *r.cached
+		r.cacheMu.RUnlock()
+		return &cp, nil
+	}
+	gen := r.gen
+	r.cacheMu.RUnlock()
+
 	var settings model.Settings
 	var accessToken, loginTitle, loginAvatar, loginRoleTag, loginLevelTag, loginSystemName, shareFooter sql.NullString
 	var loginUsername sql.NullString
@@ -31,6 +55,8 @@ func (r *SettingsRepository) Get() (*model.Settings, error) {
 	var directRateLimit sql.NullInt64
 	var webdavEnabled, webdavReadonly sql.NullBool
 	var webdavUsername, webdavPassword sql.NullString
+	var adminPasswordHash sql.NullString
+	var tokenVersion sql.NullInt64
 	err := r.db.QueryRow(`
 		SELECT id, refresh_token, COALESCE(access_token, '') as access_token, root_folder_id, site_title, site_logo,
 			   COALESCE(login_title, 'WoOpen_Auth_v10.exe') as login_title,
@@ -62,7 +88,9 @@ func (r *SettingsRepository) Get() (*model.Settings, error) {
 			   COALESCE(webdav_username, 'admin') as webdav_username,
 			   COALESCE(webdav_password, '') as webdav_password,
 			   COALESCE(webdav_readonly, 0) as webdav_readonly,
-			   COALESCE(login_username, 'Administrator') as login_username
+			   COALESCE(login_username, 'Administrator') as login_username,
+			   COALESCE(admin_password_hash, '') as admin_password_hash,
+			   COALESCE(token_version, 1) as token_version
 		FROM settings WHERE id = 1
 	`).Scan(
 		&settings.ID,
@@ -101,6 +129,8 @@ func (r *SettingsRepository) Get() (*model.Settings, error) {
 		&webdavPassword,
 		&webdavReadonly,
 		&loginUsername,
+		&adminPasswordHash,
+		&tokenVersion,
 	)
 	if err != nil {
 		return nil, err
@@ -214,6 +244,23 @@ func (r *SettingsRepository) Get() (*model.Settings, error) {
 	} else {
 		settings.LoginUsername = "Administrator"
 	}
+	if adminPasswordHash.Valid {
+		settings.AdminPasswordHash = adminPasswordHash.String
+	}
+	if tokenVersion.Valid && tokenVersion.Int64 > 0 {
+		settings.TokenVersion = int(tokenVersion.Int64)
+	} else {
+		settings.TokenVersion = 1
+	}
+
+	cp := settings
+	r.cacheMu.Lock()
+	if r.gen == gen {
+		r.cached = &cp
+		r.cachedAt = time.Now()
+	}
+	r.cacheMu.Unlock()
+
 	return &settings, nil
 }
 
@@ -296,6 +343,9 @@ func (r *SettingsRepository) Update(settings *model.Settings) error {
 		settings.WebdavReadonly,
 		time.Now(),
 	)
+	if err == nil {
+		r.invalidateCache()
+	}
 	return err
 }
 
@@ -308,7 +358,41 @@ func (r *SettingsRepository) UpdateToken(refreshToken, accessToken string) error
 			updated_at = ?
 		WHERE id = 1
 	`, refreshToken, accessToken, time.Now())
+	if err == nil {
+		r.invalidateCache()
+	}
 	return err
+}
+
+// UpdateAdminPassword 持久化管理员密码 bcrypt 哈希并递增 token_version 以吊销所有旧会话
+func (r *SettingsRepository) UpdateAdminPassword(bcryptHash string) (int, error) {
+	tx, err := r.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	if _, err := tx.Exec(`
+		UPDATE settings SET
+			admin_password_hash = ?,
+			token_version = COALESCE(token_version, 1) + 1,
+			updated_at = ?
+		WHERE id = 1
+	`, bcryptHash, time.Now()); err != nil {
+		return 0, err
+	}
+
+	var newVersion int
+	if err := tx.QueryRow(`SELECT COALESCE(token_version, 1) FROM settings WHERE id = 1`).Scan(&newVersion); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	r.invalidateCache()
+	return newVersion, nil
 }
 
 // GetAccessToken 获取AccessToken

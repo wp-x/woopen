@@ -14,6 +14,7 @@ start.sh
 
 # Data & Database
 data/
+backups/
 *.db
 *.db-wal
 *.db-shm
@@ -54,6 +55,7 @@ web/.vscode/
 *.tmp
 *.temp
 *.bak
+*.bak.*
 
 # Local agent/editor state
 .serena/

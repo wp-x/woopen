@@ -9,12 +9,16 @@ import (
 // 联通 CDN 签名直链本身会过期，此处需设为「实测有效期的 70%」。
 // 阶段0 实测方法见 docs/plan-direct-link.md；未实测前取保守值 3 分钟。
 // ponytail: 常量即可，实测后改这里；真需要热更新再挪进 settings。
-const DefaultDirectURLCacheTTL = 3 * time.Minute
+const (
+	DefaultDirectURLCacheTTL   = 3 * time.Minute
+	maxDirectURLCacheEntries   = 2048
+)
 
 // DirectURLCache 按云盘文件ID缓存联通签名直链，降低高频外链对上游API的调用。
 type DirectURLCache interface {
 	Get(fileID string) (string, bool)
 	Set(fileID, url string)
+	InvalidateAll()
 }
 
 type directTTLCache struct {
@@ -63,7 +67,34 @@ func (c *directTTLCache) Set(fileID, url string) {
 	if c.ttl <= 0 {
 		return
 	}
+	now := time.Now()
 	c.mu.Lock()
-	c.entries[fileID] = directCacheEntry{url: url, expires: time.Now().Add(c.ttl)}
+	if _, exists := c.entries[fileID]; !exists && len(c.entries) >= maxDirectURLCacheEntries {
+		for k, v := range c.entries {
+			if now.After(v.expires) {
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= maxDirectURLCacheEntries {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, v := range c.entries {
+				if oldestKey == "" || v.expires.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.expires
+				}
+			}
+			if oldestKey != "" {
+				delete(c.entries, oldestKey)
+			}
+		}
+	}
+	c.entries[fileID] = directCacheEntry{url: url, expires: now.Add(c.ttl)}
+	c.mu.Unlock()
+}
+
+func (c *directTTLCache) InvalidateAll() {
+	c.mu.Lock()
+	c.entries = make(map[string]directCacheEntry)
 	c.mu.Unlock()
 }

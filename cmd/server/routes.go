@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,7 +14,8 @@ import (
 
 // registerRoutes 注册路由
 type routeOptions struct {
-	handler *handler.Handler
+	handler        *handler.Handler
+	trustedProxies []string
 }
 
 type distInfo struct {
@@ -88,6 +88,10 @@ func registerAdminRoutes(r *gin.Engine, h *handler.Handler) {
 func registerAuthRoutes(auth *gin.RouterGroup, h *handler.Handler) {
 	auth.GET("/auth/me", h.GetMe)
 	auth.POST("/auth/logout", func(c *gin.Context) {
+		authHeader := c.GetHeader("Authorization")
+		if parts := strings.SplitN(authHeader, " ", 2); len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+			middleware.RevokeToken(strings.TrimSpace(parts[1]))
+		}
 		c.JSON(http.StatusOK, gin.H{"code": 0, "message": "已登出"})
 	})
 }
@@ -142,8 +146,41 @@ func registerStaticRoutes(r *gin.Engine, dist distInfo) {
 		r.StaticFile("/favicon.ico", filepath.Join(dist.dir, "favicon.ico"))
 	}
 	r.NoRoute(func(c *gin.Context) {
+		reqPath := c.Request.URL.Path
+		if reqPath == "/api" || strings.HasPrefix(reqPath, "/api/") {
+			c.JSON(http.StatusNotFound, gin.H{"code": 404, "message": "接口不存在"})
+			return
+		}
+		if dist.exists {
+			if staticFile, ok := resolveDistStaticFile(dist.dir, reqPath); ok {
+				c.File(staticFile)
+				return
+			}
+		}
 		serveIndex(c, dist.dir, dist.exists)
 	})
+}
+
+func resolveDistStaticFile(distDir, reqPath string) (string, bool) {
+	cleaned := filepath.Clean("/" + reqPath)
+	rel := strings.TrimPrefix(cleaned, string(filepath.Separator))
+	rel = strings.TrimPrefix(rel, "/")
+	if rel == "" || rel == "." {
+		return "", false
+	}
+	absDist, err := filepath.Abs(distDir)
+	if err != nil {
+		return "", false
+	}
+	candidate := filepath.Join(absDist, rel)
+	if !strings.HasPrefix(candidate, absDist+string(filepath.Separator)) {
+		return "", false
+	}
+	st, err := os.Stat(candidate)
+	if err != nil || st.IsDir() || !st.Mode().IsRegular() {
+		return "", false
+	}
+	return candidate, true
 }
 
 func wantsHTML(c *gin.Context) bool {
@@ -156,13 +193,13 @@ func serveIndex(c *gin.Context, distDir string, distExists bool) {
 		c.File(filepath.Join(distDir, "index.html"))
 		return
 	}
-	c.Header("Content-Type", "text/html")
+	c.Header("Content-Type", "text/html; charset=utf-8")
 	c.String(http.StatusOK, devModeHTML())
 }
 
 // devModeHTML 开发模式HTML
 func devModeHTML() string {
-	return fmt.Sprintf(`<!DOCTYPE html>
+	return `<!DOCTYPE html>
 <html>
 <head>
 	<meta charset="UTF-8">
@@ -189,7 +226,6 @@ func devModeHTML() string {
 			<li><code>PUT /api/settings</code> - 更新设置</li>
 		</ul>
 	</div>
-	<p>默认管理员密码: <code>admin123</code></p>
 </body>
-</html>`)
+</html>`
 }

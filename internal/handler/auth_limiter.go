@@ -6,8 +6,9 @@ import (
 )
 
 const (
-	loginFailureWindow = 15 * time.Minute
-	maxLoginFailures   = 10
+	loginFailureWindow      = 15 * time.Minute
+	maxLoginFailures        = 10
+	maxLoginLimiterEntries  = 10000
 )
 
 type loginFailureLimiter struct {
@@ -24,13 +25,20 @@ func (l *loginFailureLimiter) allow(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.rotateIfNeeded()
-	return l.failures[ip] < maxLoginFailures
+	count, exists := l.failures[ip]
+	if !exists && len(l.failures) >= maxLoginLimiterEntries {
+		return false
+	}
+	return count < maxLoginFailures
 }
 
 func (l *loginFailureLimiter) recordFailure(ip string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.rotateIfNeeded()
+	if _, exists := l.failures[ip]; !exists && len(l.failures) >= maxLoginLimiterEntries {
+		return
+	}
 	l.failures[ip]++
 }
 

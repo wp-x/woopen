@@ -85,13 +85,9 @@ func (h *Handler) DirectLink(c *gin.Context) {
 		h.directRejectWith(c, http.StatusGone, "链接已失效", true)
 		return
 	}
-	if share.MaxDownloads > 0 && share.DownloadCount >= share.MaxDownloads {
-		h.directRejectWith(c, http.StatusForbidden, "链接已失效", true)
-		return
-	}
 
 	settings, err := h.settingsRepo.Get()
-	if err != nil {
+	if err != nil || settings == nil {
 		h.directRejectWith(c, http.StatusInternalServerError, "服务异常", false)
 		return
 	}
@@ -108,26 +104,35 @@ func (h *Handler) DirectLink(c *gin.Context) {
 		return
 	}
 
-	// 取直链：缓存优先，miss 才打上游并计一次引用
+	// 统一原子扣减下载配额（含 60 秒防重窗口，缓存命中时同样遵循配额与日志规则）
+	receipt, allowed, err := h.consumeShareDownloadQuota(c, share, share.TargetID)
+	if err != nil {
+		h.directRejectWith(c, http.StatusInternalServerError, "服务异常", false)
+		return
+	}
+	if !allowed {
+		h.directRejectWith(c, http.StatusForbidden, "链接已失效", true)
+		return
+	}
+
+	// 取直链：缓存优先，miss 才打上游
 	downloadURL, hit := h.directCache.Get(share.TargetID)
 	if !hit {
-		downloadURL, err = h.wopanClient.GetDownloadURL(share.TargetID)
+		if h.wopanClient == nil || !h.wopanClient.IsInitialized() {
+			h.rollbackShareDownloadQuota(receipt)
+			h.directRejectWith(c, http.StatusBadGateway, "获取直链失败", true)
+			return
+		}
+		downloadURL, err = h.wopanClient.GetDownloadURLCtx(c.Request.Context(), share.TargetID)
 		if err != nil {
+			h.rollbackShareDownloadQuota(receipt)
 			h.directRejectWith(c, http.StatusBadGateway, "获取直链失败", true)
 			return
 		}
 		h.directCache.Set(share.TargetID, downloadURL)
-
-		h.shareRepo.IncrementDownloadCount(share.ID)
-		h.accessLogRepo.Create(&model.AccessLog{
-			ShareID:   share.ID,
-			Action:    "download",
-			IPAddress: c.ClientIP(),
-			UserAgent: c.GetHeader("User-Agent"),
-			Referer:   c.GetHeader("Referer"),
-		})
 	}
 
+	h.recordShareDownloadLog(c, share.ID, receipt)
 	c.Redirect(http.StatusFound, downloadURL)
 }
 
@@ -155,7 +160,9 @@ func svgEscape(s string) string {
 	return r.Replace(s)
 }
 
-// directRateLimiter 每 IP 固定窗口计数器（每分钟重置）。
+const maxDirectLimiterEntries = 10000
+
+// directRateLimiter 每 IP 固定窗口计数器（每分钟重置，容量有界防 OOM）。
 // ponytail: 固定窗口 + 全局锁，自用规模足够；需要平滑再换令牌桶。
 type directRateLimiter struct {
 	mu     sync.Mutex
@@ -180,9 +187,13 @@ func (l *directRateLimiter) allow(ip string, limit int) bool {
 		l.window = minute
 		l.counts = make(map[string]int)
 	}
-	if l.counts[ip] >= limit {
+	count, exists := l.counts[ip]
+	if !exists && len(l.counts) >= maxDirectLimiterEntries {
 		return false
 	}
-	l.counts[ip]++
+	if count >= limit {
+		return false
+	}
+	l.counts[ip] = count + 1
 	return true
 }

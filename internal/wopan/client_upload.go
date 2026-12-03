@@ -1,10 +1,10 @@
 package wopan
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"time"
 	"woopen/internal/model"
 
@@ -13,6 +13,28 @@ import (
 
 // UploadFile 上传文件到指定目录
 func (c *Client) UploadFile(ctx context.Context, parentID, fileName, contentType string, size int64, content io.Reader, onProgress func(uploaded, total int64)) (*model.FileInfo, error) {
+	// 进入重试逻辑前将非 ReadSeeker 流落盘至临时文件，防止大文件 OOM 且确保刷新重试时不会上传 0 字节文件。
+	var seeker io.ReadSeeker
+	if rs, ok := content.(io.ReadSeeker); ok {
+		seeker = rs
+	} else {
+		tmpFile, err := os.CreateTemp("", "woopen-upload-*")
+		if err != nil {
+			return nil, fmt.Errorf("创建上传临时文件失败: %w", err)
+		}
+		tmpPath := tmpFile.Name()
+		defer func() {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}()
+		written, err := io.Copy(tmpFile, content)
+		if err != nil {
+			return nil, fmt.Errorf("写入上传临时文件失败: %w", err)
+		}
+		seeker = tmpFile
+		size = written
+	}
+
 	c.uploadMu.Lock()
 	defer c.uploadMu.Unlock()
 
@@ -21,39 +43,30 @@ func (c *Client) UploadFile(ctx context.Context, parentID, fileName, contentType
 		return nil, err
 	}
 	c.syncClientTokens(client)
+	usedAccessToken := c.GetAccessToken()
 
 	// 如果没有指定父目录ID，使用根目录
 	if parentID == "" {
-		parentID = c.getRootFolderID()
-	}
-	if parentID == "" {
-		parentID = "0"
+		parentID = c.RootFolderID()
 	}
 
-	// 调用SDK的Upload2C方法
-	result, err := c.uploadFileLocked(client, uploadParams{
+	params := uploadParams{
 		ctx:         ctx,
 		parentID:    parentID,
 		fileName:    fileName,
 		contentType: contentType,
 		size:        size,
-		content:     content,
+		seeker:      seeker,
 		onProgress:  onProgress,
-	})
+	}
+
+	// 调用SDK的Upload2C方法
+	result, err := c.uploadFileLocked(client, params)
 	if err != nil && isLoginFailed(err) {
-		// Token过期，刷新后重试
-		if refreshErr := client.RefreshToken(); refreshErr != nil {
-			return nil, fmt.Errorf("刷新Token失败: %w", refreshErr)
+		if refreshErr := c.refreshIfNeeded(client, usedAccessToken); refreshErr != nil {
+			return nil, refreshErr
 		}
-		result, err = c.uploadFileLocked(client, uploadParams{
-			ctx:         ctx,
-			parentID:    parentID,
-			fileName:    fileName,
-			contentType: contentType,
-			size:        size,
-			content:     content,
-			onProgress:  onProgress,
-		})
+		result, err = c.uploadFileLocked(client, params)
 	}
 	return result, err
 }
@@ -64,7 +77,7 @@ type uploadParams struct {
 	fileName    string
 	contentType string
 	size        int64
-	content     io.Reader
+	seeker      io.ReadSeeker
 	onProgress  func(uploaded, total int64)
 }
 
@@ -73,23 +86,8 @@ func (c *Client) uploadFileLocked(client *wopan.WoClient, params uploadParams) (
 	contentType := params.contentType
 	size := params.size
 
-	// 将 io.Reader 转换为 io.ReadSeeker
-	var seeker io.ReadSeeker
-	if rs, ok := params.content.(io.ReadSeeker); ok {
-		seeker = rs
-	} else {
-		// 如果不是 ReadSeeker，读取全部内容到内存
-		// 说明：Web/API 上传通常是 multipart.File（实现 Seek），不会走到这里。
-		data, err := io.ReadAll(params.content)
-		if err != nil {
-			return nil, fmt.Errorf("读取文件内容失败: %w", err)
-		}
-		seeker = bytes.NewReader(data)
-		size = int64(len(data))
-	}
-
 	// SDK 期望从头开始读取
-	if _, err := seeker.Seek(0, io.SeekStart); err != nil {
+	if _, err := params.seeker.Seek(0, io.SeekStart); err != nil {
 		return nil, fmt.Errorf("重置上传流失败: %w", err)
 	}
 
@@ -102,7 +100,7 @@ func (c *Client) uploadFileLocked(client *wopan.WoClient, params uploadParams) (
 	uploadFile := wopan.Upload2CFile{
 		Name:        params.fileName,
 		Size:        size,
-		Content:     seeker,
+		Content:     params.seeker,
 		ContentType: contentType,
 	}
 
@@ -117,7 +115,12 @@ func (c *Client) uploadFileLocked(client *wopan.WoClient, params uploadParams) (
 		},
 	}
 
-	fileID, err := client.Upload2C(wopan.SpaceTypePersonal, uploadFile, params.parentID, "", uploadOption)
+	var fileID string
+	err := safeSDKCall(func() error {
+		var callErr error
+		fileID, callErr = client.Upload2C(wopan.SpaceTypePersonal, uploadFile, params.parentID, "", uploadOption)
+		return callErr
+	})
 	if err != nil {
 		return nil, fmt.Errorf("上传文件失败: %w", err)
 	}

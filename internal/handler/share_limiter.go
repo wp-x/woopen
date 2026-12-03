@@ -8,6 +8,7 @@ import (
 const (
 	sharePasswordWindow      = 15 * time.Minute
 	maxSharePasswordFailures = 10
+	maxShareLimiterEntries   = 10000
 )
 
 type sharePasswordLimiter struct {
@@ -24,13 +25,20 @@ func (l *sharePasswordLimiter) allow(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.rotateIfNeeded()
-	return l.failures[key] < maxSharePasswordFailures
+	count, exists := l.failures[key]
+	if !exists && len(l.failures) >= maxShareLimiterEntries {
+		return false
+	}
+	return count < maxSharePasswordFailures
 }
 
 func (l *sharePasswordLimiter) recordFailure(key string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.rotateIfNeeded()
+	if _, exists := l.failures[key]; !exists && len(l.failures) >= maxShareLimiterEntries {
+		return
+	}
 	l.failures[key]++
 }
 

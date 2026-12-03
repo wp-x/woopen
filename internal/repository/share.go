@@ -2,9 +2,23 @@ package repository
 
 import (
 	"database/sql"
+	"sort"
 	"time"
 	"woopen/internal/model"
 )
+
+func clampRepoPagination(page, pageSize, defaultSize int) (int, int) {
+	if page < 1 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = defaultSize
+	}
+	if pageSize > 200 {
+		pageSize = 200
+	}
+	return page, pageSize
+}
 
 // ShareRepository 分享仓库
 type ShareRepository struct {
@@ -123,6 +137,8 @@ func (r *ShareRepository) GetByID(id int64) (*model.Share, error) {
 
 // List 获取分享列表
 func (r *ShareRepository) List(page, pageSize int) ([]*model.Share, int64, error) {
+	page, pageSize = clampRepoPagination(page, pageSize, 20)
+
 	// 获取总数
 	var total int64
 	err := r.db.QueryRow(`SELECT COUNT(*) FROM shares`).Scan(&total)
@@ -175,6 +191,9 @@ func (r *ShareRepository) List(page, pageSize int) ([]*model.Share, int64, error
 		}
 		shares = append(shares, &share)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
 	return shares, total, nil
 }
 
@@ -221,6 +240,33 @@ func (r *ShareRepository) IncrementDownloadCount(id int64) error {
 	return err
 }
 
+// TryConsumeDownload 原子扣减一次下载配额；若分享已禁用或已达上限则返回 false。
+func (r *ShareRepository) TryConsumeDownload(id int64) (bool, error) {
+	res, err := r.db.Exec(`
+		UPDATE shares
+		SET download_count = download_count + 1
+		WHERE id = ? AND is_active = 1 AND (max_downloads = 0 OR download_count < max_downloads)
+	`, id)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected == 1, nil
+}
+
+// RollbackDownload 在上游取链失败时回滚下载计数（不低于 0）。
+func (r *ShareRepository) RollbackDownload(id int64) error {
+	_, err := r.db.Exec(`
+		UPDATE shares
+		SET download_count = MAX(0, download_count - 1)
+		WHERE id = ?
+	`, id)
+	return err
+}
+
 // CodeExists 检查share_code是否存在
 func (r *ShareRepository) CodeExists(code string) (bool, error) {
 	var count int
@@ -238,12 +284,16 @@ func NewAccessLogRepository(db *sql.DB) *AccessLogRepository {
 	return &AccessLogRepository{db: db}
 }
 
-// Create 创建访问日志
+// Create 创建访问日志（显式写入本地时间戳，确保与范围查询及 idx_logs_time 对齐）
 func (r *AccessLogRepository) Create(log *model.AccessLog) error {
+	accessedAt := log.AccessedAt
+	if accessedAt.IsZero() {
+		accessedAt = time.Now()
+	}
 	_, err := r.db.Exec(`
-		INSERT INTO access_logs (share_id, action, ip_address, user_agent, referer)
-		VALUES (?, ?, ?, ?, ?)
-	`, log.ShareID, log.Action, log.IPAddress, log.UserAgent, log.Referer)
+		INSERT INTO access_logs (share_id, action, ip_address, user_agent, referer, accessed_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`, log.ShareID, log.Action, log.IPAddress, log.UserAgent, log.Referer, accessedAt)
 	return err
 }
 
@@ -257,39 +307,73 @@ func (r *AccessLogRepository) GetStats() (totalViews, totalDownloads, todayViews
 	if err != nil {
 		return
 	}
-	today := time.Now().Format("2006-01-02")
+	now := time.Now()
+	startOfDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	endOfDay := startOfDay.AddDate(0, 0, 1)
 	err = r.db.QueryRow(`
 		SELECT COUNT(*) FROM access_logs 
-		WHERE action = 'view' AND DATE(accessed_at) = ?
-	`, today).Scan(&todayViews)
+		WHERE action = 'view' AND accessed_at >= ? AND accessed_at < ?
+	`, startOfDay, endOfDay).Scan(&todayViews)
 	return
 }
 
-// GetTrend 获取最近7天趋势
+// GetTrend 获取最近7天趋势（按本地时间零点起止范围查询，命中 idx_logs_time 索引）
 func (r *AccessLogRepository) GetTrend() ([]map[string]interface{}, error) {
+	now := time.Now()
+	loc := now.Location()
+	startOfToday := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+	start := startOfToday.AddDate(0, 0, -6)
+	end := startOfToday.AddDate(0, 0, 1)
+
 	rows, err := r.db.Query(`
-		SELECT DATE(accessed_at) as date, action, COUNT(*) as count
+		SELECT accessed_at, action
 		FROM access_logs 
-		WHERE accessed_at >= DATE('now', '-7 days')
-		GROUP BY DATE(accessed_at), action
-		ORDER BY date
-	`)
+		WHERE accessed_at >= ? AND accessed_at < ?
+		ORDER BY accessed_at ASC
+	`, start, end)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	result := make([]map[string]interface{}, 0)
+	type trendKey struct {
+		date   string
+		action string
+	}
+	counts := make(map[trendKey]int64)
 	for rows.Next() {
-		var date, action string
-		var count int64
-		if err := rows.Scan(&date, &action, &count); err != nil {
+		var accessedAt time.Time
+		var action string
+		if err := rows.Scan(&accessedAt, &action); err != nil {
 			return nil, err
 		}
+		key := trendKey{
+			date:   accessedAt.In(loc).Format("2006-01-02"),
+			action: action,
+		}
+		counts[key]++
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	keys := make([]trendKey, 0, len(counts))
+	for k := range counts {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].date != keys[j].date {
+			return keys[i].date < keys[j].date
+		}
+		return keys[i].action < keys[j].action
+	})
+
+	result := make([]map[string]interface{}, 0, len(keys))
+	for _, k := range keys {
 		result = append(result, map[string]interface{}{
-			"date":   date,
-			"action": action,
-			"count":  count,
+			"date":   k.date,
+			"action": k.action,
+			"count":  counts[k],
 		})
 	}
 	return result, nil

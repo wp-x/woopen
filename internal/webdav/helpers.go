@@ -21,9 +21,9 @@ type createFileParams struct {
 
 // createFile 创建新文件
 func (fs *WopanFS) createFile(ctx context.Context, params createFileParams) (webdav.File, error) {
-	cleanName := path.Clean(params.name)
+	cleanName := normalizePath(params.name)
 	if isIgnoredName(cleanName) {
-		return newNoopFile(cleanName), nil
+		return newEphemeralFile(fs, cleanName, nil, time.Now(), true), nil
 	}
 	fileName := path.Base(cleanName)
 	parentID := params.parentID
@@ -38,16 +38,19 @@ func (fs *WopanFS) createFile(ctx context.Context, params createFileParams) (web
 
 	return &wopanFile{
 		fs:       fs,
+		ctx:      ctx,
 		name:     cleanName,
 		parentID: parentID,
 		fileName: fileName,
 		flag:     params.flag,
 		isNew:    true,
+		modTime:  time.Now(),
 		// Use temp file spooling for WebDAV writes; avoid holding everything in memory.
 	}, nil
 }
 
 type openExistingFileParams struct {
+	ctx        context.Context
 	name       string
 	fileID     string
 	downloadID string
@@ -61,8 +64,18 @@ func (fs *WopanFS) openExistingFile(params openExistingFileParams) (webdav.File,
 	if params.info == nil {
 		return nil, os.ErrNotExist
 	}
+	if (params.flag&os.O_CREATE) != 0 && (params.flag&os.O_EXCL) != 0 {
+		return nil, os.ErrExist
+	}
 	if isIgnoredName(params.name) {
-		return newNoopFile(params.name), nil
+		writable := (params.flag&os.O_WRONLY) != 0 || (params.flag&os.O_RDWR) != 0 || (params.flag&os.O_TRUNC) != 0
+		if entry, ok := fs.getEphemeral(params.name); ok {
+			if (params.flag & os.O_TRUNC) != 0 {
+				return newEphemeralFile(fs, params.name, nil, time.Now(), true), nil
+			}
+			return newEphemeralFile(fs, params.name, entry.data, entry.modTime, writable), nil
+		}
+		return newEphemeralFile(fs, params.name, nil, time.Now(), writable), nil
 	}
 	if params.info.IsDir() {
 		return nil, os.ErrInvalid
@@ -72,19 +85,23 @@ func (fs *WopanFS) openExistingFile(params openExistingFileParams) (webdav.File,
 	if (params.flag&os.O_WRONLY) != 0 || (params.flag&os.O_RDWR) != 0 || (params.flag&os.O_TRUNC) != 0 {
 		return &wopanFile{
 			fs:              fs,
+			ctx:             params.ctx,
 			name:            params.name,
 			fileID:          params.fileID,
+			downloadID:      params.downloadID,
 			overwriteFileID: params.fileID,
 			parentID:        params.parentID,
 			fileName:        path.Base(params.name),
 			flag:            params.flag,
 			isNew:           true, // treat as "new upload on Close"
 			fileInfo:        params.info,
+			modTime:         time.Now(),
 		}, nil
 	}
 
 	return &wopanFile{
 		fs:         fs,
+		ctx:        params.ctx,
 		name:       params.name,
 		fileID:     params.fileID,
 		downloadID: params.downloadID,
@@ -137,6 +154,9 @@ func (fs *WopanFS) openDirectory(ctx context.Context, name string) (webdav.File,
 			isDir:   f.IsDir,
 		})
 	}
+
+	// 将仍在有效期内的系统元数据临时文件（如 .DS_Store / ._*）并入目录列表，保证客户端自洽
+	fileInfos = append(fileInfos, fs.listEphemeralInDir(name)...)
 
 	return &wopanDir{
 		name:    name,
@@ -193,20 +213,6 @@ func (fi *fileInfo) Mode() os.FileMode  { return fi.mode }
 func (fi *fileInfo) ModTime() time.Time { return fi.modTime }
 func (fi *fileInfo) IsDir() bool        { return fi.isDir }
 func (fi *fileInfo) Sys() interface{}   { return nil }
-
-// memBuffer 内存缓冲区
-type memBuffer struct {
-	data []byte
-}
-
-func (b *memBuffer) Write(p []byte) (n int, err error) {
-	b.data = append(b.data, p...)
-	return len(p), nil
-}
-
-func (b *memBuffer) Bytes() []byte {
-	return b.data
-}
 
 // validateTargetParent ensures WebDAV rename/move doesn't try to create nested invalid targets.
 func validateTargetParent(p string) error {

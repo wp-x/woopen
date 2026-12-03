@@ -10,6 +10,7 @@ const (
 	DefaultListCacheTTL = 30 * time.Second
 	listCacheRootDirID  = "0"
 	minListPage         = 1
+	maxListCacheEntries = 2048
 )
 
 type ListRequest struct {
@@ -76,12 +77,35 @@ func (c *listTTLCache) Get(req ListRequest) ([]*model.FileInfo, bool) {
 
 func (c *listTTLCache) Set(req ListRequest, files []*model.FileInfo) {
 	key := makeListCacheKey(req)
+	now := time.Now()
 	entry := listCacheEntry{
 		files:   cloneFileInfos(files),
-		expires: time.Now().Add(c.ttl),
+		expires: now.Add(c.ttl),
 	}
 
 	c.mu.Lock()
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= maxListCacheEntries {
+		for k, v := range c.entries {
+			if now.After(v.expires) {
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= maxListCacheEntries {
+			var oldestKey listCacheKey
+			var oldestExp time.Time
+			hasOldest := false
+			for k, v := range c.entries {
+				if !hasOldest || v.expires.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.expires
+					hasOldest = true
+				}
+			}
+			if hasOldest {
+				delete(c.entries, oldestKey)
+			}
+		}
+	}
 	c.entries[key] = entry
 	c.mu.Unlock()
 }

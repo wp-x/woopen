@@ -123,10 +123,18 @@ git clone https://github.com/wp-x/woopen.git
 cd woopen
 ```
 
-改一下 `docker-compose.yml` 里的密码，然后：
+复制 `.env.example` 为 `.env`，填入强密码和 `openssl rand -hex 32` 生成的 JWT 密钥，然后构建启动：
 
 ```bash
+cp .env.example .env
+nano .env
 docker compose up -d --build
+```
+
+后续更新可直接执行一键更新脚本（自动备份数据库到 `./backups/`、重建并校验健康状态）：
+
+```bash
+bash deploy/update.sh
 ```
 
 浏览器打开 `http://服务器IP:10010`
@@ -153,26 +161,33 @@ docker compose up -d --build
 
 | 变量 | 说明 | 默认 |
 | --- | --- | --- |
-| `WOOPEN_ADMIN_PASSWORD` | 登录密码（至少 12 位） | 必填 |
-| `WOOPEN_JWT_SECRET` | JWT 密钥（至少 32 位随机字符） | 必填 |
-| `WOOPEN_PORT` | 端口 | 10010 |
-| `WOOPEN_SITE_URL` | 域名 | 空 |
+| `WOOPEN_ADMIN_PASSWORD` | 登录密码（至少 12 位，禁止示例占位值） | 必填 |
+| `WOOPEN_JWT_SECRET` | JWT 密钥（至少 32 位随机字符，可用 `openssl rand -hex 32` 生成） | 必填 |
+| `WOOPEN_PORT` | 服务端口 / 宿主机映射端口 | `10010` |
+| `WOOPEN_SITE_URL` | 对外访问完整域名（如 `https://pan.example.com`，用于分享/二维码与管理端 CORS） | `http://localhost:10010` |
+| `WOOPEN_TRUSTED_PROXIES` | 受信任的反代 IP/CIDR（逗号分隔，直连留空；Nginx/Docker 反代可填 `127.0.0.1,172.16.0.0/12`） | 空（不信任代理头） |
+| `WOOPEN_MAX_UPLOAD_MB` | 单文件上传大小上限（MB） | `10240` |
+| `WOOPEN_ALLOW_INTERNAL_WEBHOOK` | 是否允许监控通知 Webhook 访问局域网/回环地址（`true`/`1` 开启） | `false` |
+| `WOOPEN_DATA_DIR` | SQLite 数据目录 | `./data`（容器内 `/data`） |
 
 <br>
 
 ## Nginx 反代
 
-有域名的话可以配一下：
+有域名的话可以配一下（大文件上传和 WebDAV 建议放开 `client_max_body_size`，并在 `.env` 中配置 `WOOPEN_TRUSTED_PROXIES=127.0.0.1,172.16.0.0/12` 避免反代场景下所有访客共享同一 IP 导致限流误伤）：
 
 ```nginx
 server {
     listen 80;
     server_name pan.example.com;
+    client_max_body_size 0;
 
     location / {
         proxy_pass http://127.0.0.1:10010;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
     }
 }
 ```
@@ -225,7 +240,7 @@ http://你的服务器IP:10010/dav/
 
 **认证方式**
 
-WebDAV 使用 **Basic Auth**（账号固定为 `admin`，密码为你配置的后台管理员密码）。
+WebDAV 使用 **Basic Auth**（默认账号为 `admin`，密码留空时沿用后台管理员密码；均可在「系统设置」中自定义独立账号密码、启停及只读模式）。
 
 **Windows 挂载**
 

@@ -87,6 +87,8 @@ func (r *NotificationLogRepository) Create(log *model.NotificationLog) error {
 
 // List 获取通知记录列表
 func (r *NotificationLogRepository) List(page, pageSize int) ([]*model.NotificationLog, int64, error) {
+	page, pageSize = clampRepoPagination(page, pageSize, 20)
+
 	var total int64
 	err := r.db.QueryRow(`SELECT COUNT(*) FROM notification_logs`).Scan(&total)
 	if err != nil {
@@ -116,9 +118,12 @@ func (r *NotificationLogRepository) List(page, pageSize int) ([]*model.Notificat
 			&log.ErrorMsg,
 			&log.CreatedAt,
 		); err != nil {
-			continue
+			return nil, 0, err
 		}
 		logs = append(logs, &log)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
 	}
 
 	return logs, total, nil
