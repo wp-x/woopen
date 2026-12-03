@@ -1,46 +1,123 @@
 /* ====================
-   CORE VARIABLES & RESET (NEW BRUTALISM)
+   NEO-BRUTALISM v2.0 CORE TOKENS & RESET
    ==================== */
 :root {
-  --bg-color: #0a0a0a;
-  --acid-green: #ccff00;
-  --acid-pink: #ff00ff;
-  --acid-cyan: #00ffff;
+  /* Surfaces & Ink */
+  --bg-canvas: #0b0b0c;
+  --bg-color: var(--bg-canvas);
+  --surface-window: #ffffff;
+  --surface-subtle: #f4f4f0;
+  --surface-muted: #e8e8e3;
+  --surface-terminal: #111113;
+  --ink-primary: #000000;
+  --ink-secondary: #383838;
+  --ink-muted: #666666;
   --pure-white: #ffffff;
   --pure-black: #000000;
 
-  --border-thick: 4px solid var(--pure-black);
-  --border-thin: 2px solid var(--pure-black);
-  --shadow-hard: 6px 6px 0px var(--pure-black);
-  --shadow-reverse: -4px -4px 0px var(--acid-green);
+  /* Acid & Semantic Accents */
+  --acid-lime: #ccff00;
+  --acid-green: var(--acid-lime);
+  --acid-cyan: #00f0ff;
+  --acid-magenta: #ff00aa;
+  --acid-pink: var(--acid-magenta);
+  --acid-amber: #ffb800;
+  --signal-red: #ff2a2a;
+  --signal-green: #00d66c;
+
+  /* 3-Tier Borders & Hard Shadows */
+  --border-4: 4px solid var(--ink-primary);
+  --border-3: 3px solid var(--ink-primary);
+  --border-2: 2px solid var(--ink-primary);
+  --border-thick: var(--border-4);
+  --border-thin: var(--border-2);
+
+  --shadow-window: 8px 8px 0px var(--ink-primary);
+  --shadow-card: 5px 5px 0px var(--ink-primary);
+  --shadow-btn: 3px 3px 0px var(--ink-primary);
+  --shadow-sm: 2px 2px 0px var(--ink-primary);
+  --shadow-hard: var(--shadow-window);
+  --shadow-reverse: -4px -4px 0px var(--acid-lime);
+
+  /* Typography */
+  --font-display: 'Space Grotesk', 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
+
+  /* Role-Based Motion Tokens (vibedesign.tips #011) */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-out-strong: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in: cubic-bezier(0.64, 0, 0.78, 0);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --ease-overshoot: cubic-bezier(0.34, 1.45, 0.64, 1);
+  --ease-spring: cubic-bezier(0.22, 1.28, 0.36, 1);
+
+  --dur-press: 90ms;
+  --dur-hover: 150ms;
+  --dur-ui: 220ms;
+  --dur-panel: 260ms;
+  --dur-exit: 160ms;
 
   /* Element Plus Overrides */
-  --el-color-primary: var(--pure-black);
-  /* Primary buttons are black by default in this theme */
-  --el-color-success: var(--acid-green);
-  --el-color-warning: var(--acid-pink);
-  --el-color-danger: #ff0000;
-  --el-bg-color: var(--pure-white);
-  --el-text-color-primary: var(--pure-black);
-  --el-text-color-regular: #333;
+  --el-color-primary: var(--ink-primary);
+  --el-color-success: var(--acid-lime);
+  --el-color-warning: var(--acid-amber);
+  --el-color-danger: var(--signal-red);
+  --el-bg-color: var(--surface-window);
+  --el-text-color-primary: var(--ink-primary);
+  --el-text-color-regular: var(--ink-secondary);
+  --el-border-radius-base: 0px;
+  --el-border-radius-small: 0px;
+  --el-border-radius-round: 0px;
 
-  --header-height: 60px;
+  --header-height: 56px;
+
+  /* Safe Area */
+  --safe-area-top: env(safe-area-inset-top, 0px);
+  --safe-area-bottom: env(safe-area-inset-bottom, 0px);
 }
 
-* {
+@media (max-width: 768px) {
+  :root {
+    --border-4: 3px solid var(--ink-primary);
+    --border-thick: 3px solid var(--ink-primary);
+    --shadow-window: 4px 4px 0px var(--ink-primary);
+    --shadow-card: 3px 3px 0px var(--ink-primary);
+    --shadow-hard: 4px 4px 0px var(--ink-primary);
+    --shadow-reverse: -3px -3px 0px var(--acid-lime);
+  }
+}
+
+*,
+*::before,
+*::after {
   box-sizing: border-box;
-  /* cursor: crosshair; */
-  /* User might find this annoying for a real app, keeping default or pointer */
+}
+
+/* Pitfall Guard: NEVER put overflow-x: hidden on html (causes dual vertical scrollbars) */
+html {
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  -webkit-font-smoothing: antialiased;
 }
 
 body {
   margin: 0;
   padding: 0;
-  font-family: 'Helvetica Neue', Arial, sans-serif;
-  background-color: var(--bg-color);
-  color: var(--pure-black);
+  font-family: var(--font-display);
+  background-color: transparent;
+  color: var(--ink-primary);
   min-height: 100vh;
   overflow-x: hidden;
+  line-height: 1.5;
+}
+
+code,
+pre,
+.mono,
+.tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 /* ====================
@@ -48,12 +125,9 @@ body {
    ==================== */
 .noise-bg {
   position: fixed;
-  top: 0;
-  left: 0;
-  width: 100%;
-  height: 100%;
+  inset: 0;
   z-index: -2;
-  opacity: 0.05;
+  opacity: 0.045;
   background: url('data:image/svg+xml;utf8,%3Csvg viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg"%3E%3Cfilter id="noiseFilter"%3E%3CfeTurbulence type="fractalNoise" baseFrequency="0.65" numOctaves="3" stitchTiles="stitch"/%3E%3C/filter%3E%3Crect width="100%25" height="100%25" filter="url(%23noiseFilter)"/%3E%3C/svg%3E');
   pointer-events: none;
 }
@@ -65,536 +139,323 @@ body {
   width: 200%;
   height: 200%;
   background-image:
-    linear-gradient(var(--acid-green) 1px, transparent 1px),
-    linear-gradient(90deg, var(--acid-green) 1px, transparent 1px);
-  background-size: 60px 60px;
+    linear-gradient(var(--acid-lime) 1px, transparent 1px),
+    linear-gradient(90deg, var(--acid-lime) 1px, transparent 1px);
+  background-size: 64px 64px;
   transform: perspective(1000px) rotateX(60deg) translateY(0);
-  animation: cyber-move 10s linear infinite;
-  opacity: 0.2;
+  animation: cyber-move 12s linear infinite;
+  opacity: 0.16;
   z-index: -1;
   pointer-events: none;
+  transition: opacity var(--dur-panel) var(--ease-out);
+}
+
+body.bg-minimal .cyber-grid {
+  animation: none !important;
+  transform: none;
+  inset: 0;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  background-size: 32px 32px;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.05) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.05) 1px, transparent 1px);
+  opacity: 1;
 }
 
 @keyframes cyber-move {
   0% {
     transform: perspective(1000px) rotateX(60deg) translateY(0);
   }
-
   100% {
-    transform: perspective(1000px) rotateX(60deg) translateY(60px);
+    transform: perspective(1000px) rotateX(60deg) translateY(64px);
+  }
+}
+
+@media (max-width: 768px) {
+  .cyber-grid {
+    background-size: 40px 40px;
+  }
+
+  @keyframes cyber-move {
+    0% {
+      transform: perspective(1000px) rotateX(60deg) translateY(0);
+    }
+    100% {
+      transform: perspective(1000px) rotateX(60deg) translateY(40px);
+    }
+  }
+}
+
+/* Reduced Motion (System + User Toggle) */
+body.reduce-motion .cyber-grid {
+  animation: none !important;
+}
+
+body.reduce-motion *,
+body.reduce-motion *::before,
+body.reduce-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cyber-grid {
+    animation: none !important;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 
 /* ====================
-   UI COMPONENTS (NEO-BRUTALISM)
+   GLOBAL TRANSITIONS
    ==================== */
-.window-frame {
-  background: var(--pure-white);
-  border: var(--border-thick);
-  box-shadow: var(--shadow-hard);
+.fade-enter-active {
+  transition: opacity var(--dur-ui) var(--ease-out), transform var(--dur-ui) var(--ease-out);
 }
-
-.window-header {
-  background: var(--pure-black);
-  color: var(--acid-green);
-  padding: 10px 15px;
-  font-weight: 900;
-  text-transform: uppercase;
-  font-size: 20px;
-  letter-spacing: -1px;
-  border-bottom: var(--border-thick);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-/* Brutalist Button */
-.btn-brutal {
-  background: var(--pure-black);
-  color: var(--pure-white);
-  border: none;
-  padding: 15px 30px;
-  font-size: 18px;
-  font-weight: 900;
-  text-transform: uppercase;
-  letter-spacing: 1px;
-  position: relative;
-  transition: transform 0.1s;
-  cursor: pointer;
-}
-
-.btn-brutal:hover {
-  background: var(--acid-pink);
-  color: var(--pure-black);
-  box-shadow: 4px 4px 0 var(--pure-black);
-  transform: translate(-2px, -2px);
-}
-
-.btn-brutal:active {
-  transform: translate(0, 0);
-  box-shadow: none;
-}
-
-/* Element Plus Button Overrides to match Brutal style */
-.el-button--primary {
-  --el-button-bg-color: var(--pure-black);
-  --el-button-border-color: var(--pure-black);
-  --el-button-hover-bg-color: var(--acid-pink);
-  --el-button-hover-border-color: var(--acid-pink);
-  --el-button-hover-text-color: var(--pure-black);
-  border-radius: 0 !important;
-  font-weight: 900;
-  border: 2px solid var(--pure-black) !important;
-  box-shadow: 4px 4px 0 rgba(0, 0, 0, 0.2);
-  transition: all 0.1s;
-}
-
-.el-button--primary:hover {
-  transform: translate(-2px, -2px);
-  box-shadow: 6px 6px 0 var(--pure-black);
-}
-
-.el-input__wrapper {
-  border-radius: 0 !important;
-  border: 2px solid var(--pure-black) !important;
-  box-shadow: none !important;
-  background-color: #eee;
-}
-
-.el-input__wrapper:hover,
-.el-input__wrapper.is-focus {
-  background-color: var(--acid-green) !important;
-  box-shadow: 4px 4px 0 var(--pure-black) !important;
-}
-
-.el-card {
-  border-radius: 0 !important;
-  border: var(--border-thin) !important;
-  box-shadow: 4px 4px 0 var(--pure-black) !important;
-  overflow: visible !important;
-  /* Allow shadows to show */
-}
-
-/* Global transitions */
-.fade-enter-active,
 .fade-leave-active {
-  transition: opacity 0.2s ease;
+  transition: opacity var(--dur-exit) var(--ease-in), transform var(--dur-exit) var(--ease-in);
 }
-
-.fade-enter-from,
+.fade-enter-from {
+  opacity: 0;
+  transform: translateY(6px);
+}
 .fade-leave-to {
   opacity: 0;
-}
-
-/* Scrollbars */
-::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
-  background: var(--pure-black);
-}
-
-::-webkit-scrollbar-thumb {
-  background: var(--acid-green);
-  border: 2px solid var(--pure-black);
-}
-
-::-webkit-scrollbar-corner {
-  background: var(--pure-black);
-}
-
-/* Element Plus Table Overrides */
-.el-table {
-  --el-table-header-bg-color: var(--pure-black);
-  --el-table-header-text-color: var(--pure-white);
-  --el-table-row-hover-bg-color: var(--acid-cyan) !important;
-  --el-table-border-color: var(--pure-black);
-  border: var(--border-thick) !important;
-  font-family: monospace;
-}
-
-.el-table th.el-table__cell {
-  background-color: var(--pure-black) !important;
-  color: var(--pure-white) !important;
-  border-bottom: var(--border-thick) !important;
-  text-transform: uppercase;
-  font-weight: 900;
-}
-
-/* File Name Wrapping */
-.file-name {
-  display: flex !important;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-  width: 100%;
-}
-
-.name-text {
-  flex: 1;
-  white-space: normal;
-  word-break: break-all;
-  line-height: 1.4;
-}
-
-.file-icon-brutal svg {
-  stroke: var(--pure-black);
-  stroke-width: 40px !important;
-  /* Thicken the lines */
-}
-
-.el-table td.el-table__cell {
-  border-bottom: var(--border-thin) !important;
-  color: var(--pure-black);
-  font-weight: bold;
-  padding: 8px 0 !important;
-  /* Compact padding */
-}
-
-/* Remove default table borders to use ours */
-.el-table--border::after,
-.el-table--group::after,
-.el-table::before {
-  display: none;
-}
-
-/* Dialog Brutal Ops */
-.el-dialog {
-  border-radius: 0 !important;
-  border: var(--border-thick) !important;
-  box-shadow: var(--shadow-hard) !important;
-  background: var(--pure-white) !important;
-}
-
-.el-dialog__header {
-  background: var(--pure-black);
-  margin-right: 0 !important;
-  padding: 15px 20px !important;
-  border-bottom: var(--border-thick);
-}
-
-.el-dialog__title {
-  color: var(--acid-green) !important;
-  font-weight: 900;
-  text-transform: uppercase;
-  font-family: 'Helvetica Neue', sans-serif;
-}
-
-.el-dialog__headerbtn .el-dialog__close {
-  color: var(--pure-white) !important;
-  font-weight: bold;
-}
-
-.el-dialog__headerbtn:hover .el-dialog__close {
-  color: var(--acid-pink) !important;
-}
-
-/* Breadcrumb */
-.el-breadcrumb__inner {
-  font-family: monospace;
-  font-weight: bold;
-  color: var(--pure-black) !important;
-}
-
-.el-breadcrumb__inner.is-link:hover {
-  color: var(--acid-pink) !important;
-}
-
-.el-tag {
-  border-radius: 0 !important;
-  border: 2px solid var(--pure-black) !important;
-  font-weight: bold;
-  box-shadow: 2px 2px 0 rgba(0, 0, 0, 0.1);
-  color: var(--pure-black) !important;
-}
-
-.el-tag--success {
-  background-color: var(--pure-black) !important;
-  color: var(--pure-white) !important;
-}
-
-/* Success 提示消息 - 黑白高对比（原绿白看不清字） */
-.el-message--success {
-  --el-message-bg-color: var(--pure-white);
-  --el-message-border-color: var(--pure-black);
-  --el-message-text-color: var(--pure-black);
-  border: 2px solid var(--pure-black) !important;
-  border-radius: 0 !important;
-  box-shadow: 4px 4px 0 rgba(0, 0, 0, 0.15);
-}
-
-.el-message--success .el-message__icon,
-.el-message--success .el-message__content {
-  color: var(--pure-black) !important;
-}
-
-.el-tag--danger {
-  background-color: #ff4d4d !important;
-  color: white !important;
-}
-
-.el-tag--info {
-  background-color: #eee !important;
-}
-
-/* Alert */
-.el-alert {
-  border: 2px solid var(--pure-black);
-  border-radius: 0;
-  box-shadow: 4px 4px 0 rgba(0, 0, 0, 0.1);
-}
-
-/* Brutal Small Button */
-.btn-brutal-small {
-  border: 2px solid var(--pure-black) !important;
-  background: var(--pure-white) !important;
-  color: var(--pure-black) !important;
-  border-radius: 0 !important;
-  font-weight: 900 !important;
-  padding: 8px 16px !important;
-  font-size: 13px !important;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  box-shadow: 3px 3px 0 var(--pure-black);
-  transition: all 0.1s;
-}
-
-.btn-brutal-small:hover {
-  transform: translate(-2px, -2px);
-  box-shadow: 5px 5px 0 var(--pure-black);
-  background: var(--acid-cyan) !important;
-}
-
-.btn-brutal-small:active {
-  transform: translate(0, 0);
-  box-shadow: 2px 2px 0 var(--pure-black);
-}
-
-.btn-brutal-small.secondary:hover {
-  background: var(--acid-pink) !important;
-}
-
-/* Primary (Green) variant */
-.btn-brutal-small.el-button[style*="acid-green"],
-.btn-brutal-small[style*="acid-green"] {
-  background: var(--acid-green) !important;
-  color: var(--pure-black) !important;
-}
-
-.btn-brutal-small.el-button[style*="acid-green"]:hover,
-.btn-brutal-small[style*="acid-green"]:hover {
-  background: var(--acid-cyan) !important;
-}
-
-/* Danger (Pink) variant */
-.btn-brutal-small.el-button[style*="acid-pink"],
-.btn-brutal-small[style*="acid-pink"] {
-  background: var(--acid-pink) !important;
-  color: var(--pure-white) !important;
-}
-
-.btn-brutal-small.el-button[style*="acid-pink"]:hover,
-.btn-brutal-small[style*="acid-pink"]:hover {
-  background: red !important;
-}
-
-/* Dark variant */
-.btn-brutal-small.el-button[style*="black"],
-.btn-brutal-small[style*="black"] {
-  background: var(--pure-black) !important;
-  color: var(--pure-white) !important;
-}
-
-.btn-brutal-small.el-button[style*="black"]:hover,
-.btn-brutal-small[style*="black"]:hover {
-  background: var(--acid-pink) !important;
-  color: var(--pure-black) !important;
-}
-
-/* Brutal Icon Button */
-.btn-brutal-icon {
-  border: 2px solid var(--pure-black) !important;
-  background: var(--pure-white) !important;
-  color: var(--pure-black) !important;
-  border-radius: 0 !important;
-  width: 32px !important;
-  height: 32px !important;
-  padding: 0 !important;
-  display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  box-shadow: 2px 2px 0 var(--pure-black);
-}
-
-.btn-brutal-icon:hover {
-  transform: translate(-1px, -1px);
-  box-shadow: 3px 3px 0 var(--pure-black);
-  background: var(--acid-green) !important;
-}
-
-.btn-brutal-icon.danger:hover {
-  background: #ff4d4d !important;
-  color: white !important;
-}
-
-/* Status Tags */
-.status-tag {
-  border: 2px solid var(--pure-black);
-  padding: 2px 6px;
-  font-weight: bold;
-  font-size: 12px;
-  background: white;
-}
-
-.status-tag.yes {
-  background: var(--acid-green);
-}
-
-.status-tag.no {
-  background: #eee;
-  color: #999;
-}
-
-.status-tag.online {
-  background: var(--acid-green);
-}
-
-.status-tag.offline {
-  background: red;
-  color: white;
-}
-
-.link-actions,
-.row-actions {
-  display: flex;
-  gap: 8px;
-  align-items: center;
+  transform: translateY(-4px);
 }
 
 /* ====================
-   移动端全局样式优化
+   SCROLLBARS
    ==================== */
-
-/* 安全区域 CSS 变量 */
-:root {
-  --safe-area-top: env(safe-area-inset-top, 0px);
-  --safe-area-bottom: env(safe-area-inset-bottom, 0px);
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+  background: var(--surface-terminal);
 }
 
-/* 移动端基础优化 */
+::-webkit-scrollbar-thumb {
+  background: var(--acid-lime);
+  border: 2px solid var(--ink-primary);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--acid-cyan);
+}
+
+::-webkit-scrollbar-corner {
+  background: var(--surface-terminal);
+}
+
+/* ====================
+   ELEMENT PLUS NEO-BRUTALIST v2.0 OVERRIDES
+   (Ensures date-picker, poppers, messages, inputs stay 0px-radius & high-contrast)
+   ==================== */
+.el-button {
+  border-radius: 0 !important;
+  font-family: var(--font-display);
+  font-weight: 800;
+  border: var(--border-2) !important;
+  box-shadow: var(--shadow-btn);
+  transition: transform var(--dur-hover) var(--ease-out), box-shadow var(--dur-hover) var(--ease-out), background-color var(--dur-hover) var(--ease-out);
+}
+
+.el-button:hover {
+  transform: translate(-2px, -2px);
+  box-shadow: 5px 5px 0 var(--ink-primary);
+}
+
+.el-button:active {
+  transform: translate(1px, 1px);
+  box-shadow: 1px 1px 0 var(--ink-primary);
+}
+
+.el-button--primary {
+  --el-button-bg-color: var(--ink-primary);
+  --el-button-border-color: var(--ink-primary);
+  --el-button-text-color: var(--pure-white);
+  --el-button-hover-bg-color: var(--acid-lime);
+  --el-button-hover-border-color: var(--ink-primary);
+  --el-button-hover-text-color: var(--ink-primary);
+}
+
+.el-input__wrapper,
+.el-textarea__inner,
+.el-select__wrapper {
+  border-radius: 0 !important;
+  border: var(--border-2) !important;
+  box-shadow: none !important;
+  background-color: var(--surface-subtle) !important;
+  font-family: var(--font-mono);
+  color: var(--ink-primary) !important;
+  transition: background-color var(--dur-hover) var(--ease-out), box-shadow var(--dur-hover) var(--ease-out);
+}
+
+.el-input__wrapper:hover,
+.el-input__wrapper.is-focus,
+.el-textarea__inner:focus,
+.el-select__wrapper.is-focused {
+  background-color: var(--pure-white) !important;
+  box-shadow: 3px 3px 0 var(--ink-primary) !important;
+}
+
+.el-popper.is-light,
+.el-picker__popper.el-popper,
+.el-select__popper.el-popper {
+  border-radius: 0 !important;
+  border: var(--border-3) !important;
+  box-shadow: var(--shadow-card) !important;
+  background: var(--surface-window) !important;
+}
+
+.el-popper__arrow {
+  display: none !important;
+}
+
+.el-date-picker,
+.el-picker-panel {
+  border-radius: 0 !important;
+  font-family: var(--font-mono) !important;
+  color: var(--ink-primary) !important;
+}
+
+.el-date-table td.current:not(.disabled) .el-date-table-cell__text,
+.el-date-table td.today .el-date-table-cell__text {
+  border-radius: 0 !important;
+  background-color: var(--acid-lime) !important;
+  color: var(--ink-primary) !important;
+  border: 2px solid var(--ink-primary);
+  font-weight: 900;
+}
+
+.el-select-dropdown__item.is-selected {
+  background-color: var(--acid-lime) !important;
+  color: var(--ink-primary) !important;
+  font-weight: 800;
+}
+
+.el-select-dropdown__item.is-hovering {
+  background-color: var(--surface-muted) !important;
+  color: var(--ink-primary) !important;
+}
+
+.el-input-number {
+  border-radius: 0 !important;
+}
+
+.el-input-number__decrease,
+.el-input-number__increase {
+  border-radius: 0 !important;
+  background: var(--surface-muted) !important;
+  color: var(--ink-primary) !important;
+  border-color: var(--ink-primary) !important;
+  font-weight: 900;
+}
+
+.el-input-number__decrease:hover,
+.el-input-number__increase:hover {
+  background: var(--acid-lime) !important;
+  color: var(--ink-primary) !important;
+}
+
+.el-switch {
+  --el-switch-on-color: var(--acid-lime);
+  --el-switch-off-color: var(--surface-muted);
+}
+
+.el-switch__core {
+  border-radius: 0 !important;
+  border: 2px solid var(--ink-primary) !important;
+  height: 24px !important;
+  min-width: 46px !important;
+}
+
+.el-switch__core .el-switch__action {
+  border-radius: 0 !important;
+  background: var(--ink-primary) !important;
+  width: 16px !important;
+  height: 16px !important;
+}
+
+.el-message {
+  border-radius: 0 !important;
+  border: var(--border-3) !important;
+  box-shadow: var(--shadow-card) !important;
+  background: var(--surface-window) !important;
+  color: var(--ink-primary) !important;
+  font-family: var(--font-mono) !important;
+  font-weight: 700 !important;
+  padding: 12px 18px !important;
+}
+
+.el-message--success {
+  border-left: 8px solid var(--acid-lime) !important;
+}
+
+.el-message--warning {
+  border-left: 8px solid var(--acid-amber) !important;
+}
+
+.el-message--error {
+  border-left: 8px solid var(--signal-red) !important;
+}
+
+.el-message .el-message__content,
+.el-message .el-message__icon {
+  color: var(--ink-primary) !important;
+}
+
+.el-pagination {
+  --el-pagination-button-bg-color: var(--surface-window);
+  --el-pagination-hover-color: var(--ink-primary);
+  font-family: var(--font-mono);
+  font-weight: 700;
+}
+
+.el-pagination button,
+.el-pager li {
+  border-radius: 0 !important;
+  border: 2px solid var(--ink-primary) !important;
+  margin: 0 3px !important;
+  background: var(--surface-window) !important;
+  color: var(--ink-primary) !important;
+  min-width: 32px !important;
+  height: 32px !important;
+}
+
+.el-pager li.is-active {
+  background: var(--acid-lime) !important;
+  color: var(--ink-primary) !important;
+  box-shadow: 2px 2px 0 var(--ink-primary);
+}
+
+.el-pagination button:hover:not(:disabled),
+.el-pager li:hover:not(.is-active) {
+  background: var(--acid-cyan) !important;
+}
+
+/* ====================
+   MOBILE GLOBAL DEFAULTS
+   ==================== */
 @media (max-width: 768px) {
   body {
     -webkit-text-size-adjust: 100%;
     -webkit-tap-highlight-color: transparent;
   }
 
-  /* 触摸友好 - 最小触摸区域 */
-  button,
-  .el-button,
-  [role="button"] {
-    min-height: 36px;
-  }
-
-  /* 窗口控制按钮特殊处理 */
-  .window-controls button {
-    min-width: 36px;
-    min-height: 36px;
-  }
-
-  /* 阴影缩小 */
-  .window-frame {
-    box-shadow: 4px 4px 0px var(--pure-black);
-  }
-
-  .el-card {
-    box-shadow: 3px 3px 0 var(--pure-black) !important;
-  }
-
-  /* 隐藏滚动条 */
   ::-webkit-scrollbar {
     width: 0;
     height: 0;
-  }
-
-  /* Element Plus Dialog 优化 */
-  .el-dialog {
-    width: 95vw !important;
-    margin: 10px auto !important;
-  }
-
-  .el-dialog__body {
-    padding: 15px !important;
-  }
-
-  /* Element Plus Table 优化 */
-  .el-table {
-    font-size: 12px;
-  }
-
-  .el-table td.el-table__cell,
-  .el-table th.el-table__cell {
-    padding: 8px 4px !important;
-  }
-
-  /* Element Plus 日期选择器和下拉框优化 */
-  .el-date-editor,
-  .el-select {
-    width: 100% !important;
-  }
-
-  /* 按钮样式优化 */
-  .btn-brutal {
-    padding: 12px 20px;
-    font-size: 14px;
-  }
-
-  .btn-brutal-small {
-    padding: 6px 12px !important;
-    font-size: 12px !important;
-    box-shadow: 2px 2px 0 var(--pure-black);
-  }
-
-  .btn-brutal-icon {
-    width: 36px !important;
-    height: 36px !important;
-    min-width: 44px;
-    min-height: 44px;
-  }
-
-  /* 窗口头部优化 */
-  .window-header {
-    font-size: 14px;
-    padding: 8px 12px;
-  }
-
-  /* 输入框优化 */
-  .brutal-input {
-    padding: 10px 12px;
-    font-size: 14px;
-  }
-}
-
-/* 超小屏幕优化 (375px 及以下) */
-@media (max-width: 375px) {
-  .window-header {
-    font-size: 12px;
-    padding: 8px 10px;
-  }
-
-  .btn-brutal {
-    padding: 12px 15px;
-    font-size: 14px;
-  }
-
-  .el-button {
-    padding: 8px 12px !important;
-    font-size: 12px !important;
-  }
-
-  .el-card__header {
-    padding: 12px !important;
-  }
-
-  .el-card__body {
-    padding: 12px !important;
   }
 }

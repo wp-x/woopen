@@ -59,7 +59,8 @@ const router = createRouter({
         // 404
         {
             path: '/:pathMatch(.*)*',
-            component: () => import('../views/NotFound.vue')
+            component: () => import('../views/NotFound.vue'),
+            meta: { title: '页面未找到' }
         }
     ]
 })

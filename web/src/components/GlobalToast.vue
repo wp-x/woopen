@@ -1,174 +1,294 @@
 <template>
-  <div class="toast-container">
-    <div 
-      class="toast-box" 
-      :class="{ 
-        'show': uiStore.toast.show, 
-        'success': uiStore.toast.type === 'success', 
-        'error': uiStore.toast.type === 'error' 
-      }"
-    >
-      <div class="toast-content">
-        <div class="toast-icon">
-          {{ uiStore.toast.type === 'success' ? '✅' : '⚠️' }}
+  <div class="toast-container" aria-live="polite">
+    <Transition name="brutal-toast">
+      <div
+        v-if="uiStore.toast.show"
+        :key="uiStore.toast.id"
+        class="toast-box"
+        :class="[uiStore.toast.type, { 'is-paused': uiStore.toast.paused }]"
+        @mouseenter="uiStore.pauseToast()"
+        @mouseleave="uiStore.resumeToast()"
+      >
+        <div class="toast-content">
+          <div class="toast-stamp" :class="uiStore.toast.type" aria-hidden="true">
+            <svg v-if="uiStore.toast.type === 'success'" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="square">
+              <path d="M4 10.5l4 4L16.5 6" />
+            </svg>
+            <svg v-else-if="uiStore.toast.type === 'warning'" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square">
+              <path d="M10 3L18 17H2L10 3z" />
+              <path d="M10 8.2v3.6" />
+              <circle cx="10" cy="14.3" r="0.8" fill="currentColor" />
+            </svg>
+            <svg v-else viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="square">
+              <path d="M5 5l10 10M15 5L5 15" />
+            </svg>
+          </div>
+
+          <div class="toast-text">
+            <div class="toast-title-row">
+              <span class="toast-title">{{ uiStore.toast.title }}</span>
+              <span v-if="uiStore.toast.paused" class="toast-paused-pill">PAUSED</span>
+            </div>
+            <div class="toast-desc">{{ uiStore.toast.message }}</div>
+          </div>
+
+          <button
+            v-if="uiStore.toast.actionLabel"
+            type="button"
+            class="toast-action-btn"
+            @click="uiStore.triggerToastAction()"
+          >
+            {{ uiStore.toast.actionLabel }}
+          </button>
+
+          <button
+            type="button"
+            class="toast-close-btn"
+            aria-label="关闭通知"
+            @click="uiStore.hideToast()"
+          >
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square">
+              <path d="M3 3l10 10M13 3L3 13" />
+            </svg>
+          </button>
         </div>
-        <div class="toast-text">
-          <div class="toast-title">{{ uiStore.toast.title }}</div>
-          <div class="toast-desc">{{ uiStore.toast.message }}</div>
+
+        <div class="toast-progress">
+          <div
+            class="toast-bar"
+            :class="uiStore.toast.type"
+            :style="barStyle"
+          ></div>
         </div>
-        <button class="toast-close-btn" @click="uiStore.toast.show = false">X</button>
       </div>
-      <div class="toast-progress">
-        <!-- 动画逻辑：show 为 false 时 width 为 100% (准备状态)，show 为 true 时 width 变为 0% (开始倒计时) -->
-        <div class="toast-bar" :style="{ transition: uiStore.toast.show ? 'width 3s linear' : 'none', width: uiStore.toast.show ? '0%' : '100%' }"></div>
-      </div>
-    </div>
+    </Transition>
   </div>
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useUIStore } from '../stores/ui'
 
 const uiStore = useUIStore()
+
+const barStyle = computed(() => {
+  const duration = Math.max(100, uiStore.toast.duration || 3200)
+  return {
+    animationDuration: `${duration}ms`,
+    animationPlayState: uiStore.toast.paused ? 'paused' : 'running'
+  }
+})
 </script>
 
 <style scoped>
-/* ====================
-   顶部通知 (汉化版 - 严格复刻)
-   ==================== */
 .toast-container {
-    position: fixed; 
-    top: 20px; 
-    left: 50%; 
-    transform: translateX(-50%); 
-    z-index: 9999; 
-    pointer-events: none;
-    width: auto;
+  position: fixed;
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 11000;
+  pointer-events: none;
+  max-width: calc(100vw - 24px);
 }
 
 .toast-box {
-    background: var(--pure-white, #ffffff); 
-    border: 4px solid var(--pure-black, #000000); 
-    box-shadow: 8px 8px 0 var(--pure-black, #000000);
-    min-width: 350px; 
-    display: flex; 
-    flex-direction: column; 
-    pointer-events: auto;
-    transform: translateY(-150%); 
-    transition: transform 0.3s cubic-bezier(0.18, 0.89, 0.32, 1.28);
+  background: var(--surface-window, #ffffff);
+  border: var(--border-4, 4px solid #000000);
+  box-shadow: 7px 7px 0 var(--ink-primary, #000000);
+  min-width: 360px;
+  max-width: 520px;
+  display: flex;
+  flex-direction: column;
+  pointer-events: auto;
 }
 
-.toast-box.show { 
-    transform: translateY(0); 
+.toast-content {
+  padding: 12px 14px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
 }
 
-.toast-content { 
-    padding: 15px 20px; 
-    display: flex; 
-    align-items: center; 
-    gap: 15px; 
+.toast-stamp {
+  width: 34px;
+  height: 34px;
+  border: 2px solid var(--ink-primary, #000);
+  box-shadow: 2px 2px 0 var(--ink-primary, #000);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
-.toast-icon { 
-    font-size: 30px; 
+.toast-stamp.success {
+  background: var(--acid-lime, #ccff00);
+  color: var(--ink-primary, #000);
 }
 
-.toast-text { 
-    display: flex; 
-    flex-direction: column; 
+.toast-stamp.warning {
+  background: var(--acid-amber, #ffb800);
+  color: var(--ink-primary, #000);
 }
 
-.toast-title { 
-    font-weight: 900; 
-    font-size: 16px; 
-    text-transform: uppercase; 
+.toast-stamp.error {
+  background: var(--signal-red, #ff2a2a);
+  color: var(--pure-white, #fff);
 }
 
-.toast-desc { 
-    font-family: monospace; 
-    font-size: 12px; 
-    color: #555; 
-    margin-top: 2px; 
+.toast-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.toast-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.toast-title {
+  font-weight: 900;
+  font-size: 14px;
+  letter-spacing: 0.02em;
+  color: var(--ink-primary, #000);
+}
+
+.toast-paused-pill {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 900;
+  padding: 1px 6px;
+  background: var(--ink-primary, #000);
+  color: var(--acid-amber, #ffb800);
+}
+
+.toast-desc {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-secondary, #383838);
+  margin-top: 2px;
+  word-break: break-word;
+}
+
+.toast-action-btn {
+  background: var(--acid-cyan, #00f0ff);
+  color: var(--ink-primary, #000);
+  border: 2px solid var(--ink-primary, #000);
+  box-shadow: 2px 2px 0 var(--ink-primary, #000);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 900;
+  padding: 5px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.toast-action-btn:hover {
+  background: var(--acid-lime, #ccff00);
 }
 
 .toast-close-btn {
-    margin-left: auto; 
-    background: none; 
-    border: 2px solid black; 
-    font-weight: bold; 
-    cursor: pointer;
-    padding: 2px 8px;
-    font-family: monospace;
+  background: var(--surface-subtle, #f4f4f0);
+  color: var(--ink-primary, #000);
+  border: 2px solid var(--ink-primary, #000);
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
 }
+
 .toast-close-btn:hover {
-    background: black;
-    color: white;
+  background: var(--ink-primary, #000);
+  color: var(--pure-white, #fff);
 }
 
-.toast-progress { 
-    height: 6px; 
-    width: 100%; 
-    background: black; 
-    position: relative; 
+.toast-progress {
+  height: 6px;
+  width: 100%;
+  background: var(--surface-terminal, #111113);
+  border-top: 2px solid var(--ink-primary, #000);
+  overflow: hidden;
 }
 
-.toast-bar { 
-    height: 100%; 
-    background: var(--acid-green, #ccff00); 
-    /* width 和 transition 由 style 绑定动态控制 */
+.toast-bar {
+  height: 100%;
+  width: 100%;
+  transform-origin: left center;
+  animation-name: toast-countdown;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
 }
 
-.toast-box.success .toast-bar { 
-    background: var(--acid-green, #ccff00); 
+.toast-bar.success {
+  background: var(--acid-lime, #ccff00);
 }
 
-.toast-box.error .toast-icon { 
-    color: red; 
+.toast-bar.warning {
+  background: var(--acid-amber, #ffb800);
 }
 
-.toast-box.error .toast-bar {
-    background: red;
+.toast-bar.error {
+  background: var(--signal-red, #ff2a2a);
 }
 
-/* 移动端响应式优化 */
+@keyframes toast-countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+/* #016 Blur-clear entrance & snappy ease-in exit */
+.brutal-toast-enter-active {
+  transition:
+    transform var(--dur-panel, 260ms) var(--ease-out-strong),
+    opacity var(--dur-panel, 260ms) var(--ease-out-strong),
+    filter var(--dur-panel, 260ms) var(--ease-out-strong);
+}
+
+.brutal-toast-leave-active {
+  transition:
+    transform var(--dur-exit, 160ms) var(--ease-in),
+    opacity var(--dur-exit, 160ms) var(--ease-in);
+}
+
+.brutal-toast-enter-from {
+  opacity: 0;
+  transform: translateY(-18px) scale(0.96);
+  filter: blur(4px);
+}
+
+.brutal-toast-leave-to {
+  opacity: 0;
+  transform: translateY(-12px) scale(0.97);
+}
+
 @media (max-width: 768px) {
-    .toast-container {
-        top: calc(20px + env(safe-area-inset-top, 0px));
-        left: 10px;
-        right: 10px;
-        transform: none;
-        width: auto;
-    }
+  .toast-container {
+    top: calc(12px + var(--safe-area-top, 0px));
+    left: 12px;
+    right: 12px;
+    transform: none;
+    max-width: none;
+  }
 
-    .toast-box {
-        min-width: unset;
-        width: 100%;
-        box-shadow: 4px 4px 0 var(--pure-black, #000000);
-    }
+  .toast-box {
+    min-width: 0;
+    width: 100%;
+    box-shadow: 4px 4px 0 var(--ink-primary, #000);
+  }
 
-    .toast-content {
-        padding: 12px 15px;
-        gap: 10px;
-    }
-
-    .toast-icon {
-        font-size: 24px;
-    }
-
-    .toast-title {
-        font-size: 14px;
-    }
-
-    .toast-desc {
-        font-size: 11px;
-    }
-
-    .toast-close-btn {
-        min-width: 44px;
-        min-height: 44px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-    }
+  .toast-close-btn {
+    width: 34px;
+    height: 34px;
+  }
 }
 </style>
